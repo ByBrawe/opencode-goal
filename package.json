@@ -117,19 +117,19 @@
   },
   "dependencies": {
     "@opencode-ai/plugin": ">=1.4.0 <2",
-    "@opencode/plugin": "2.0.22"
+    "@opencode/plugin": "2.4.4"
   },
   "devDependencies": {
     "@opencode-ai/plugin": "1.18.9",
     "@types/node": "^22.0.0",
     "typescript": "^5.8.3",
-    "@opentui/core": "0.5.14",
-    "@opentui/solid": "0.5.14",
-    "solid-js": "1.9.12"
+    "@opentui/core": "0.9.12",
+    "@opentui/solid": "0.9.12",
+    "solid-js": "1.9.17"
   },
   "peerDependencies": {
-    "@opentui/core": ">=0.5.14 <0.10",
-    "@opentui/solid": ">=0.5.14 <0.10",
+    "@opentui/core": ">=0.8.0 <0.10",
+    "@opentui/solid": ">=0.8.0 <0.10",
     "solid-js": ">=1.9.12 <2"
   },
   "peerDependenciesMeta": {

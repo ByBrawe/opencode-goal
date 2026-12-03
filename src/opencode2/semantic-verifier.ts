@@ -42,6 +42,7 @@ export interface OpenCode2VerifierSessionAPI {
     metadata?: Readonly<UnknownRecord>
   }): unknown | Promise<unknown>
   wait?(input: { sessionID: string }): unknown | Promise<unknown>
+  remove?(input: { sessionID: string }): unknown | Promise<unknown>
   delete?(input: { sessionID: string }): unknown | Promise<unknown>
   interrupt?(input: { sessionID: string }): unknown | Promise<unknown>
 }
@@ -481,9 +482,10 @@ export function createOpenCode2SemanticVerifierRuntime(
         resultSignals.delete(childID)
         failureSignals.delete(childID)
         verifierSessions.delete(childID)
+        const remove = session.remove ?? session.delete
         await bestEffortWithin(
-          typeof session.delete === "function"
-            ? () => Promise.resolve(session.delete!({ sessionID: childID }))
+          typeof remove === "function"
+            ? () => Promise.resolve(remove.call(session, { sessionID: childID }))
             : undefined,
         )
       }

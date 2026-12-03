@@ -47,3 +47,8 @@ export type OpenCode2SwitchModelAcceptsVerifierSelection = Expect<
 export type OpenCode2AgentLookupAcceptsTitleAgent = Expect<
   { agentID: string } extends AgentGetInput ? true : false
 >
+
+/** 2.4.4 exposes remove rather than the historical delete alias. */
+export type OpenCode2RemoveAcceptsSessionIdentity = Expect<
+  { sessionID: string } extends Parameters<OfficialContext["session"]["remove"]>[0] ? true : false
+>

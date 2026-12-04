@@ -75,8 +75,8 @@ function parseContainsContract(value: string): FileRequirementInput {
 
 function parseLimit(option: string, raw: string | undefined, integer = false): number {
   if (raw === undefined) throw new Error(`${option} expects a non-negative number`)
-  const value = integer ? Number(raw) : Number.parseFloat(raw)
-  if (!Number.isFinite(value) || value < 0 || (integer && !Number.isInteger(value))) {
+  const value = Number(raw)
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw.trim()) || !Number.isFinite(value) || value < 0 || (integer && !Number.isSafeInteger(value))) {
     throw new Error(`${option} expects a non-negative ${integer ? "integer" : "number"}`)
   }
   return value

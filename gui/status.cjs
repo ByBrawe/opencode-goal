@@ -198,6 +198,7 @@ function StatusView(ctx,props) {
   const header=el("header");const refresh=button(t("Refresh","Yenile"),()=>readStatus());
   header.append(el("h2","",TITLE),refresh);
   const connection=el("p","sub"), metrics=el("div","metrics"), cards=el("div"), formHost=el("div");
+  connection.setAttribute("role","status");
   const raw=el("details");raw.append(el("summary","",t("Raw server status","Ham sunucu durumu")));const output=el("pre");raw.append(output);
   const notice=el("p","sub");notice.setAttribute("role","status");
   const footer=el("small","sub",t("Status reads use no model. Confirmed native commands can start work.","Durum sorguları model kullanmaz. Onaylanan native komutlar çalışma başlatabilir."));
@@ -269,8 +270,24 @@ function StatusView(ctx,props) {
     }
     const queue=data.items.filter(i=>i.kind==="queue");
     if(queue.length){
-      cards.append(el("h3","",t("Goal queue","Hedef kuyruğu")));for(const item of queue)cards.append(cardFor(item,data));
-      if(!primary.length||primary[0].status==="completed")cards.append(control(t(...actionLabels.next),"goalx","next",false,data));
+      cards.append(el("h3","",t("Goal queue","Hedef kuyruğu")));
+      const activating=queue.some(item=>item.status==="activating");
+      for(const [index,item] of queue.entries()){
+        const card=cardFor(item,data);
+        card.prepend(el("p","sub",t("Position ","Sıra ")+(index+1)));
+        if(!activating&&item.status==="queued"&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(item.id)){
+          const row=el("div","actions");
+          if(index>0)row.append(control(t("Move up","Yukarı taşı"),"goalx","queue move "+item.id+" "+index,false,data));
+          if(index+1<queue.length)row.append(control(t("Move down","Aşağı taşı"),"goalx","queue move "+item.id+" "+(index+2),false,data));
+          row.append(control(t("Remove queued goal","Kuyruktan kaldır"),"goalx","queue remove "+item.id,true,data));
+          card.append(row);
+        }
+        cards.append(card);
+      }
+      if(activating)cards.append(el("p","sub",t("Queue activation is in progress; changes are disabled.","Kuyruk etkinleştiriliyor; değişiklikler kapalı.")));
+      const total=Number(data.metrics.find(m=>m.label==="Queued")?.value);
+      if(Number.isSafeInteger(total)&&total>queue.length)cards.append(el("p","sub",t("Showing ","Gösterilen ")+queue.length+" / "+total));
+      if(!activating&&(!primary.length||primary[0].status==="completed"))cards.append(control(t(...actionLabels.next),"goalx","next",false,data));
     }
     if(!formHost.firstChild)buildForm();
     lock();
@@ -285,7 +302,7 @@ function StatusView(ctx,props) {
   };
   const objective=field(t("Objective","Hedef"),"textarea",null,t("Describe the objective…","Hedefi yaz…"));objective.input.maxLength=8000;
   const mode=field(t("Completion mode","Tamamlanma modu"),"select");
-  for(const [value,label] of [["verified",t("Verified","Doğrulamalı")],["continuous",t("Continuous","Sürekli")]]){
+  for(const [value,label] of [["",t("Default / keep existing","Varsayılan / mevcut modu koru")],["verified",t("Verified","Doğrulamalı")],["continuous",t("Continuous","Sürekli")]]){
     const option=el("option","",label);option.value=value;mode.input.append(option);
   }
   const number=(label,max,initial="",step="1")=>{
@@ -329,7 +346,7 @@ function StatusView(ctx,props) {
           if(!task||task.length>8000||task.startsWith("--"))throw Error(t("Enter a valid objective, not a command option.","Komut seçeneği yerine geçerli hedef gir."));
           const budget=limits();
           if(action!=="edit"&&!budget.includes("--max-turns"))budget.push("--max-turns","20");
-          args=[...(action==="create"?[]:[action]),"--"+mode.input.value,...budget,...lineOptions("--accept",criteria),...lineOptions("--constraint",constraints),...lineOptions("--file",files),...lineOptions("--check",checks),quote(task)].join(" ");
+          args=[...(action==="create"?[]:[action]),...(mode.input.value?["--"+mode.input.value]:[]),...budget,...lineOptions("--accept",criteria),...lineOptions("--constraint",constraints),...lineOptions("--file",files),...lineOptions("--check",checks),quote(task)].join(" ");
         }
         await execute(label,"goalx",args,action==="edit",snapshot);
       }catch(err){notice.textContent=String(err?.message??err);}
@@ -373,7 +390,10 @@ function StatusView(ctx,props) {
         if(!valid(old,ref)||old.schemaVersion!==1)throw error;
         data={ready:false,text:old.text,metrics:[],items:[],token:""};
       }
-      if(isCurrent()&&!controller.signal.aborted)render(data);
+      if(isCurrent()){
+      if(controller.signal.aborted)throw Error("Status request timed out");
+      render(data);
+    }
     }catch{if(isCurrent()){render(null);connection.textContent=t("Server status unavailable. Check the matching plugin.","Sunucu durumu alınamadı. Eklentiyi kontrol et.");}}
     finally{clearTimeout(timeout);if(pending===controller)pending=undefined;}
   }

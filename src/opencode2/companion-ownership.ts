@@ -24,8 +24,7 @@ function supportsNativeGoal(version: string): boolean {
 }
 function rpcUnavailable(error: unknown): boolean {
   const item = record(error)
-  return item?.type === "rpc.unavailable" || record(item?.data)?.type === "rpc.unavailable" ||
-    record(item?.error)?.type === "rpc.unavailable"
+  return [item?.type, record(item?.data)?.type, record(item?.error)?.type].some(type => type === "rpc.unavailable" || type === "rpc.method_not_found")
 }
 async function readPeer(ctx: PeerHost, definition: object, method: string, sessionID: string): Promise<unknown> {
   const rpc = ctx.rpc as (definition: object) => PeerClient

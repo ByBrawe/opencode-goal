@@ -4,7 +4,9 @@ import { registerGoalStatusRpc, type GoalStatusHost } from './status-rpc.js'
 // Presentation adds no lifecycle/continuation path. Both shipped V2
 // entries delegate to the same tested Goal implementation.
 export async function setupNativeGoals(ctx: Parameters<typeof core.setup>[0]): Promise<() => Promise<void>> {
-  const stopStatus = await registerGoalStatusRpc(ctx as unknown as GoalStatusHost)
+  let stopStatus: () => Promise<void> = async () => {}
+  try { stopStatus = await registerGoalStatusRpc(ctx as unknown as GoalStatusHost) }
+  catch { console.warn("[GoalX] Optional status RPC unavailable; native lifecycle remains enabled.") }
   let stopCore: (() => Promise<void>) | undefined
   try { stopCore = await core.setup(ctx) }
   catch (error) { await stopStatus().catch(() => {}); throw error }

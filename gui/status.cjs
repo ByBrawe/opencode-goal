@@ -221,7 +221,13 @@ function StatusView(ctx,props) {
     return data;
   }
   function lock(){
-    root.querySelectorAll("[data-control]").forEach(n=>{n.disabled=actionBusy||!snapshot?.ready;});
+    const goal=snapshot?.items?.find(item=>item.kind==="goal");
+    const mutable=!!goal&&!["handed_off","handoff_pending"].includes(goal.status);
+    root.querySelectorAll("[data-control]").forEach(n=>{
+      const intent=n.dataset.intent;
+      n.disabled=actionBusy||!snapshot?.ready||(intent==="create"&&!!goal&&goal.status!=="completed")||
+        ((intent==="edit"||intent==="budget")&&!mutable);
+    });
   }
   const translations={State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Çalışıyor","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
   const actionLabels={pause:["Pause","Duraklat"],resume:["Resume","Devam et"],clear:["Clear goal","Hedefi sil"],next:["Next goal","Sıradaki hedef"],now:["Run now","Şimdi çalıştır"],stop:["Stop / remove","Durdur / kaldır"]};
@@ -245,6 +251,7 @@ function StatusView(ctx,props) {
     if(actions.childNodes.length)card.append(actions);return card;
   }
   function render(data){
+    const requirementsOpen=cards.querySelector("details")?.open ?? false;
     snapshot=data;metrics.replaceChildren();cards.replaceChildren();output.textContent=data?.text??"";
     if(!data?.ready){connection.textContent=t("Detailed status unavailable; controls disabled.","Ayrıntılı durum alınamadı; kontroller kapalı.");lock();return;}
     connection.textContent=t("Connected · ","Bağlı · ")+new Date().toLocaleTimeString();
@@ -256,7 +263,7 @@ function StatusView(ctx,props) {
     if(!primary.length)cards.append(el("p","sub",t(KIND==="goal"?"No live Goal.":"No Loop jobs.",KIND==="goal"?"Aktif hedef yok.":"Loop işi yok.")));
     const requirements=data.items.filter(i=>i.kind==="requirement");
     if(requirements.length){
-      const section=el("details");section.append(el("summary","",t("Requirements","Gereksinimler")+" ("+requirements.length+")"));
+      const section=el("details");section.open=requirementsOpen;section.append(el("summary","",t("Requirements","Gereksinimler")+" ("+requirements.length+")"));
       for(const item of requirements)section.append(cardFor(item,data));cards.append(section);
     }
     const queue=data.items.filter(i=>i.kind==="queue");
@@ -268,46 +275,71 @@ function StatusView(ctx,props) {
     lock();
   }
   function buildForm(){
-    const form=el("form");form.addEventListener("submit",e=>e.preventDefault());
-    form.append(el("h3","",KIND==="goal"?t("Goal editor","Hedef düzenleyici"):t("Create Loop","Loop oluştur")));
-    const text=el("textarea");text.placeholder=t("Describe the task…","Görevi yaz…");text.maxLength=8000;
-    const select=el("select");
-    for(const option of KIND==="goal"?[["verified",t("Verified","Doğrulamalı")],["continuous",t("Continuous","Sürekli")]]:[["0s",t("Every idle","Her boşta")],["30s","30s"],["1m","1m"],["5m","5m"],["15m","15m"],["1h","1h"]]){
-      const node=el("option","",option[1]);node.value=option[0];select.append(node);
-    }
-    const limit=el("input");limit.type="number";limit.min="1";limit.max="1000";limit.value=KIND==="goal"?"20":"5";
-    const limitLabel=el("label","",KIND==="goal"?t("Maximum turns","Azami tur"):t("Maximum runs","Azami çalışma"));limitLabel.append(limit);
-    const name=el("input");name.placeholder=t("Optional job name","İsteğe bağlı iş adı");name.maxLength=64;
-    form.append(text,select,limitLabel);if(KIND==="loop")form.append(name);
-    const row=el("div","actions");
-    const build=(prefix,label)=>{
-      const b=button(label,async()=>{
-        const task=text.value.trim().replace(/\s+/g," "), count=Number(limit.value);
-        if(!task||task.length>8000||!Number.isInteger(count)||count<1||count>1000){notice.textContent=t("Enter a task and a valid limit.","Görev ve geçerli sınır gir.");return;}
-        let args;
-        if(KIND==="goal"){
-          if(task.startsWith("--")){notice.textContent=t("The objective cannot start with a command option.","Hedef komut seçeneğiyle başlayamaz.");return;}
-          const quoted='"'+task.replace(/\\/g,"\\\\").replace(/"/g,'\\"')+'"';
-          args=(prefix?prefix+" ":"")+"--"+select.value+" --max-turns "+count+" "+quoted;
-        }else{
-          // The current Loop parser recognizes flags even inside quotes.
-          if(/(^|\s)--\S/.test(task)||!/^([A-Za-z0-9_-]{1,64})?$/.test(name.value.trim())){
-            notice.textContent=t("Use plain task text and a simple job name; advanced flags belong in /loop.","Düz görev metni ve basit iş adı kullan; gelişmiş seçenekler /loop içindir.");return;
-          }
-          args=select.value+" --prompt --multi --max-runs "+count+(name.value.trim()?" --name "+name.value.trim():"")+" "+task;
-        }
-        await execute(label,KIND==="goal"?"goalx":"loop",args,false,snapshot);
-      },"primary");b.dataset.control="1";return b;
-    };
-    row.append(build("",t("Create","Oluştur")));
-    if(KIND==="goal")row.append(build("edit",t("Edit","Düzenle")),build("add",t("Queue","Kuyruğa ekle")));
-    form.append(row);formHost.append(form);
+  const form=el("form");form.addEventListener("submit",e=>e.preventDefault());
+  form.append(el("h3","",t("Goal editor","Hedef düzenleyici")));
+  const field=(label,tag,type,placeholder)=>{
+    const wrapper=el("label","",label),input=el(tag);
+    if(type)input.type=type;if(placeholder)input.placeholder=placeholder;
+    input.setAttribute("aria-label",label);wrapper.append(input);return {wrapper,input};
+  };
+  const objective=field(t("Objective","Hedef"),"textarea",null,t("Describe the objective…","Hedefi yaz…"));objective.input.maxLength=8000;
+  const mode=field(t("Completion mode","Tamamlanma modu"),"select");
+  for(const [value,label] of [["verified",t("Verified","Doğrulamalı")],["continuous",t("Continuous","Sürekli")]]){
+    const option=el("option","",label);option.value=value;mode.input.append(option);
   }
+  const number=(label,max,initial="",step="1")=>{
+    const item=field(label,"input","number");item.input.min="0";item.input.max=String(max);item.input.step=step;item.input.value=initial;return item;
+  };
+  const turns=number(t("Maximum turns","Azami tur"),10000,"20"),tokens=number(t("Maximum tokens","Azami token"),1000000000),
+    minutes=number(t("Maximum minutes","Azami dakika"),100000,"","0.1"),cost=number(t("Maximum cost (USD)","Azami maliyet (USD)"),100000,"","0.01");
+  const criteria=field(t("Acceptance criteria (one per line)","Kabul ölçütleri (satır başına bir tane)"),"textarea"),constraints=field(t("Constraints (one per line)","Kısıtlar (satır başına bir tane)"),"textarea"),
+    files=field(t("Required project files (one per line)","Gerekli proje dosyaları (satır başına bir tane)"),"textarea"),
+    checks=field(t("Optional verification commands (one per line)","İsteğe bağlı doğrulama komutları (satır başına bir tane)"),"textarea");
+  for(const item of [criteria,constraints,files,checks])item.input.maxLength=4000;
+  form.append(objective.wrapper,mode.wrapper,turns.wrapper);
+  const advanced=el("details");advanced.append(el("summary","",t("Contract and budget options","Sözleşme ve bütçe seçenekleri")),criteria.wrapper,constraints.wrapper,files.wrapper,checks.wrapper,tokens.wrapper,minutes.wrapper,cost.wrapper,
+    el("p","sub",t("Blank limits leave the existing/default value. Zero explicitly clears a limit. Verification commands can execute in the project; none are added automatically.","Boş sınırlar mevcut/varsayılan değeri korur. Sıfır sınırı kaldırır. Doğrulama komutları projede çalışabilir; otomatik komut eklenmez.")));
+  form.append(advanced);
+  const quote=value=>'"'+value.replace(/\\/g,"\\\\").replace(/"/g,'\\"')+'"';
+  const limits=()=>{
+    const args=[];
+    for(const [flag,item,whole] of [["--max-turns",turns,true],["--max-tokens",tokens,true],["--max-minutes",minutes,false],["--max-cost",cost,false]]){
+      const raw=item.input.value.trim();if(!raw)continue;
+      const value=Number(raw);
+      if(!Number.isFinite(value)||value<0||value>Number(item.input.max)||(whole&&!Number.isSafeInteger(value)))throw Error(t("Invalid budget limit.","Geçersiz bütçe sınırı."));
+      args.push(flag,String(value));
+    }return args;
+  };
+  const lineOptions=(flag,item)=>{
+    const values=item.input.value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+    if(values.length>30)throw Error(t("At most 30 entries per field.","Her alanda en fazla 30 satır."));
+    return values.flatMap(value=>[flag,quote(value)]);
+  };
+  const row=el("div","actions");
+  function make(action,label){
+    const b=button(label,async()=>{
+      try{
+        let args;
+        if(action==="budget"){
+          const budget=limits();if(!budget.length)throw Error(t("Enter at least one budget limit.","En az bir bütçe sınırı gir."));
+          args=["budget",...budget].join(" ");
+        }else{
+          const task=objective.input.value.trim().replace(/\s+/g," ");
+          if(!task||task.length>8000||task.startsWith("--"))throw Error(t("Enter a valid objective, not a command option.","Komut seçeneği yerine geçerli hedef gir."));
+          args=[...(action==="create"?[]:[action]),"--"+mode.input.value,...limits(),...lineOptions("--accept",criteria),...lineOptions("--constraint",constraints),...lineOptions("--file",files),...lineOptions("--check",checks),quote(task)].join(" ");
+        }
+        await execute(label,"goalx",args,action==="edit",snapshot);
+      }catch(err){notice.textContent=String(err?.message??err);}
+    },"primary");b.dataset.control="1";b.dataset.intent=action;return b;
+  }
+  row.append(make("create",t("Create","Oluştur")),make("edit",t("Edit","Düzenle")),make("add",t("Queue","Kuyruğa ekle")),make("budget",t("Update budget only","Yalnız bütçeyi güncelle")));
+  form.append(row);formHost.append(form);
+}
   async function execute(label,name,args,danger,expected){
     const ref=scope();if(actionBusy||!current(ref)||!expected?.ready||!snapshot?.ready)return;
     actionBusy=true;lock();
     try{
-      const ok=await ctx.dialogs.confirm({title:label,description:"/"+name+" "+args+"\n\n"+t("This acts on the selected session. GoalX pause/edit/clear can interrupt current work; commands may incur provider costs.","İşlem seçili oturumu etkiler. GoalX duraklatma/düzenleme/silme mevcut çalışmayı kesebilir; komutlar model ücreti doğurabilir."),confirm:label,danger});
+      const ok=await ctx.dialogs.confirm({title:label,description:"/"+name+" "+args+"\n\n"+t("This acts on the selected session. Commands may start model work or run explicitly configured verification commands; GoalX pause/edit/clear can interrupt current work.","İşlem seçili oturumu etkiler. Model veya açıkça girilen doğrulama komutları çalışabilir. GoalX duraklatma/düzenleme/silme mevcut çalışmayı kesebilir."),confirm:label,danger});
       if(!ok||!current(ref))return;
       const controller=new AbortController();actionController=controller;
       const timeout=setTimeout(()=>controller.abort(),20000);

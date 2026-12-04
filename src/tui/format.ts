@@ -224,3 +224,48 @@ export function formatGoalSidebar(root: string, sessionID: string): string {
   if (items.length > 3) lines.push(`… +${items.length - 3} more`)
   return translateCoreText(lines.join("\n"))
 }
+
+
+/** Read-only structured Goal dashboard, using the same safe shard reader as TUI. */
+export function readGoalDashboard(root: string, sessionID: string) {
+  const key = shard(sessionID)
+  const goalRead = safeReadJson(root, path.join(root, ".opencode", "goals", key + ".json"))
+  const queueRead = safeReadJson(root, path.join(root, ".opencode", "goal-sequences", key + ".json"))
+  const goal = goalRead.state === "valid" && validGoal(goalRead.value, sessionID) ? goalRead.value : null
+  const queue = queueRead.state === "valid" && validSequence(queueRead.value, sessionID) ? queueRead.value : null
+  const ready = goalRead.state !== "invalid" && queueRead.state !== "invalid" && (goalRead.state !== "valid" || !!goal) && (queueRead.state !== "valid" || !!queue)
+  const clean = (v: unknown, n = 500) => String(v ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim().slice(0,n)
+  const num = (v: unknown) => Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(finiteNumber(v))))
+  const metrics: Array<{ label: string; value: string }> = []
+  const items: Array<{ id: string; kind: string; title: string; status: string; detail: string; meta: string; current: number; total: number; actions: string[] }> = []
+  const queued = queue?.items ?? []
+  const token = createHash("sha256").update(JSON.stringify([ready, goal?.id, goal?.revision, goal?.status, goal?.objective, queued.map(i => [i.id,i.activating,i.objective])])).digest("hex")
+  if (!ready) return {ready,token,metrics,items}
+  if (goal) {
+    const required = goal.requirements.filter(item => item && item.required !== false)
+    const proven = required.filter(item => item.status === "proven").length
+    const actions: string[] = []
+    if (goal.status === "active") actions.push("pause")
+    if (["paused","waiting_user","blocked","usage_limited"].includes(goal.status)) actions.push("resume")
+    if (!["handoff_pending","handed_off"].includes(goal.status)) actions.push("clear")
+    const model = [goal.execution?.model?.providerID,goal.execution?.model?.modelID].filter(Boolean).join("/")
+    metrics.push({label:"State",value:clean(goal.status,120)},{label:"Requirements",value:proven+"/"+required.length},
+      {label:"Turns",value:num(goal.usage?.turns)+"/"+budgetValue(goal.budget?.maxTurns,compactNumber)},
+      {label:"Tokens",value:compactNumber(num(goal.usage?.tokens))+"/"+budgetValue(goal.budget?.maxTokens,compactNumber)},
+      {label:"Cost",value:Math.max(0,finiteNumber(goal.usage?.cost)).toFixed(4)+"/"+budgetValue(goal.budget?.maxCost,v=>v.toFixed(4))},
+      {label:"Runtime",value:compactDuration(num(goal.usage?.runtimeMs))})
+    items.push({id:clean(goal.id,256),kind:"goal",title:clean(goal.objective),status:clean(goal.status,40),
+      detail:clean(goal.stopReason||goal.progressNotes?.at(-1)?.summary||""),meta:clean((goal.completionMode??"verified")+" · r"+(goal.revision??"?")+(model?" · "+model:"")),
+      current:proven,total:required.length,actions})
+    for (const [index,raw] of goal.requirements.slice(0,50).entries()) {
+      if (!raw || typeof raw !== "object") continue
+      const item = raw as {text?:unknown;status?:unknown;required?:boolean;verification?:unknown}
+      items.push({id:"requirement:"+index,kind:"requirement",title:clean(item.text??("Requirement "+(index+1))),status:clean(item.status,40),
+        detail:item.required===false?"Optional":"Required",meta:clean(item.verification),current:0,total:0,actions:[]})
+    }
+    if(goal.requirements.length>50)metrics.push({label:"More requirements",value:String(goal.requirements.length-50)})
+  } else metrics.push({label:"State",value:"No live Goal"})
+  metrics.push({label:"Queued",value:String(queued.length)})
+  for(const item of queued.slice(0,25)) items.push({id:clean(item.id,256),kind:"queue",title:clean(item.objective),status:item.activating?"activating":"queued",detail:"",meta:"",current:0,total:0,actions:[]})
+  return {ready,token,metrics,items}
+}

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { isDeepStrictEqual } from "node:util"
+import { parseJsonc } from "./install-jsonc.js"
 import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -28,7 +29,7 @@ const nativeGoalCommandMode = process.env.OPENCODE_GOAL_NATIVE_COMMANDS === "1"
 const uninstallRequested = installerArgs.length === 1 && ["--uninstall", "uninstall", "--remove"].includes(installerArgs[0] ?? "")
 
 if (installerArgs.includes("--help") || installerArgs.includes("-h")) {
-  console.log(`OpenCode Goals installer/updater\n\nUsage:\n  opencode-goal\n  npx -y @bybrawe/opencode-goal@latest\n  npx -y @bybrawe/opencode-goal@latest --uninstall\n\nInstall/update adds ${packageName} to the global OpenCode config, pins the exact package version,\nand defaults to native OpenCode 2 plugins and the plugin-native /goal command.\nUse --legacy-v1 for V1 and its managed commands/goal.md bridge, or --native-v2 to select V2 explicitly.\nNo host executable is launched to select the config dialect.\nUninstall removes OpenCode Goals package/local plugin registrations and the managed /goal command\nbut preserves project Goal state and any user-owned goal.md file.\n\nSet OPENCODE_CONFIG_DIR to target a non-default OpenCode config directory.`)
+  console.log(`OpenCode Goals installer/updater\n\nUsage:\n  opencode-goal\n  npx -y @bybrawe/opencode-goal@latest\n  npx -y @bybrawe/opencode-goal@latest --uninstall\n\nInstall/update adds ${packageName} to the global OpenCode config, pins the exact package version,\nand preserves an unambiguous existing plugin/plugins dialect (new configs default to V2).\nUse --legacy-v1 for V1 and its managed commands/goal.md bridge, or --native-v2 for /goalx and an intentional V2 migration.\nMixed dialects require an explicit selection. OPENCODE_GOAL_HOST_VERSION may also select the host major.\nNo host executable is launched to select the config dialect.\nUninstall removes OpenCode Goals package/local plugin registrations and the managed /goal command\nbut preserves project Goal state and any user-owned goal.md file.\n\nSet OPENCODE_CONFIG_DIR to target a non-default OpenCode config directory.`)
   process.exit(0)
 }
 
@@ -40,92 +41,6 @@ if (installerArgs.includes("--version") || installerArgs.includes("-v")) {
 if (installerArgs.length && !uninstallRequested) {
   console.error(`Unknown installer option: ${installerArgs[0]}`)
   process.exit(2)
-}
-
-function stripJsonComments(input: string): string {
-  let output = ""
-  let quote = ""
-  let escaped = false
-  let lineComment = false
-  let blockComment = false
-  for (let index = 0; index < input.length; index += 1) {
-    const char = input[index] ?? ""
-    const next = input[index + 1] ?? ""
-    if (lineComment) {
-      if (char === "\n" || char === "\r") {
-        lineComment = false
-        output += char
-      }
-      continue
-    }
-    if (blockComment) {
-      if (char === "*" && next === "/") {
-        blockComment = false
-        index += 1
-      } else if (char === "\n" || char === "\r") {
-        output += char
-      }
-      continue
-    }
-    if (quote) {
-      output += char
-      if (escaped) escaped = false
-      else if (char === "\\") escaped = true
-      else if (char === quote) quote = ""
-      continue
-    }
-    if (char === '"') {
-      quote = char
-      output += char
-      continue
-    }
-    if (char === "/" && next === "/") {
-      lineComment = true
-      index += 1
-      continue
-    }
-    if (char === "/" && next === "*") {
-      blockComment = true
-      index += 1
-      continue
-    }
-    output += char
-  }
-  return output
-}
-
-function stripTrailingCommas(input: string): string {
-  let output = ""
-  let quote = ""
-  let escaped = false
-  for (let index = 0; index < input.length; index += 1) {
-    const char = input[index] ?? ""
-    if (quote) {
-      output += char
-      if (escaped) escaped = false
-      else if (char === "\\") escaped = true
-      else if (char === quote) quote = ""
-      continue
-    }
-    if (char === '"') {
-      quote = char
-      output += char
-      continue
-    }
-    if (char === ",") {
-      let lookahead = index + 1
-      while (/\s/.test(input[lookahead] ?? "")) lookahead += 1
-      if (input[lookahead] === "]" || input[lookahead] === "}") continue
-    }
-    output += char
-  }
-  return output
-}
-
-function parseJsonc(input: string): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(stripTrailingCommas(stripJsonComments(input)))
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("OpenCode config root must be a JSON object")
-  return parsed as Record<string, unknown>
 }
 
 function skipTrivia(source: string, start: number): number {

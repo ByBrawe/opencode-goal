@@ -52,6 +52,8 @@ the Desktop server's own command registry.
 
 ### What the installer does
 
+For an existing configuration, the installer preserves an unambiguous `plugin` (V1) or `plugins` (V2) array. A new configuration with neither key defaults to native V2. If both dialects are present, explicitly choose `--native-v2` or `--legacy-v1`; the installer does not guess or execute a host from PATH. `OPENCODE_GOAL_HOST_VERSION` also selects the intended major. After upgrading a V1 host to OpenCode 2, use `npx -y @bybrawe/opencode-goal@latest --native-v2` for an intentional migration (available in the next package containing this change).
+
 The installer:
 
 - finds the global OpenCode config directory;
@@ -504,3 +506,5 @@ Event replay and dashboard waits (unreleased): GoalX ignores repeated native eve
 Read-only Goal health (unreleased, #282): `/goalx status`, the native sidebar and Desktop dashboard distinguish waiting for user input, persisted retry windows, unresolved handoffs and active Goals without recorded host progress for at least 30 minutes. A missing/overdue retry (five-minute grace) is flagged for review, not silently resumed. These are advisory observations from saved state, not proof of a stalled/running model. They do not schedule work, mutate records or emit recurring notifications. The dashboard prioritizes a health warning over a secondary progress note within its existing RPC size limit. Real-host validation and persistent notification delivery remain open.
 
 Chat telemetry and location ownership (unreleased, #275/#277): legacy V1 chat message/model-parameter telemetry still retries fresh snapshots, but exhausted stale-write/lock-timeout contention in these advisory writes does not reject the chat. Lifecycle and completion writes retain their strict errors. The V2 session resolver now checks the actual plugin directory and workspace identity, matching the status RPC boundary; handoff creation carries an available workspace ID. The read-only model status tool includes the same health hints as the dashboard. Older prototype contexts with no location retain identity-based resolution. This is source-level hardening, not a new real-host compatibility verdict.
+
+Installer dialect preservation (unreleased, #275): a V1-only config is no longer silently rewritten as V2 by an ordinary update. Explicit switches/environment settings remain authoritative. Mixed dialects require an explicit choice. Config parsing is shared with the legacy rewrite implementation; comments and trailing commas do not affect the decision. This does not detect an installed executable or verify a running host version.

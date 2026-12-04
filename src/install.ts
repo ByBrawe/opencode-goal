@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process"
+import { parseJsonc } from "./install-jsonc.js"
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -21,21 +22,38 @@ const legacyInstaller = join(dirname(fileURLToPath(import.meta.url)), "install-l
 const rawInstallerArgs = process.argv.slice(2)
 const installerArgs = rawInstallerArgs.filter((arg) => !["--native-v2", "--legacy-v1"].includes(arg))
 
-// Installation selects a config dialect; it must not execute whichever host
-// happens to win PATH lookup. Native V2 is the default, including before a host
-// has been installed. Keep an explicit V1 escape hatch and the historical
-// target-version environment variable for companion installers.
-function installTargetMajor(): 1 | 2 {
+// Existing config keys are a dialect hint, not a claim about the running
+// host version. Preserve an unambiguous existing dialect; never execute
+// whichever host happens to win PATH lookup. New configs default to V2.
+async function installTargetMajor(existing: string[]): Promise<1 | 2> {
   if (rawInstallerArgs.includes("--native-v2") && rawInstallerArgs.includes("--legacy-v1")) {
     throw new Error("Use either --native-v2 or --legacy-v1, not both.")
   }
   if (rawInstallerArgs.includes("--legacy-v1")) return 1
   if (rawInstallerArgs.includes("--native-v2")) return 2
   const target = String(process.env.OPENCODE_GOAL_HOST_VERSION ?? "").trim()
-  if (!target) return 2
-  const match = target.match(/^(?:opencode(?:2)?\s+v?)?v?([12])(?:\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)?$/)
-  if (!match) throw new Error("Invalid OPENCODE_GOAL_HOST_VERSION; choose --native-v2 or --legacy-v1 explicitly.")
-  return match[1] === "1" ? 1 : 2
+  if (target) {
+    const match = target.match(/^(?:opencode(?:2)?\s+v?)?v?([12])(?:\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)?$/)
+    if (!match) throw new Error("Invalid OPENCODE_GOAL_HOST_VERSION; choose --native-v2 or --legacy-v1 explicitly.")
+    return match[1] === "1" ? 1 : 2
+  }
+  let legacy = false
+  let native = false
+  for (const name of existing) {
+    const config = parseJsonc(await readFile(join(configDir, name), "utf8"))
+    for (const key of ["plugin", "plugins"] as const) {
+      if (!Object.prototype.hasOwnProperty.call(config, key)) continue
+      if (!Array.isArray(config[key])) throw new Error(`Invalid '${key}' array in ${name}; no configuration was changed.`)
+      if (key === "plugin") legacy = true
+      else native = true
+    }
+  }
+  if (legacy && native) throw new Error("Existing configs contain both plugin and plugins keys. Choose --native-v2 or --legacy-v1 explicitly before migrating registrations.")
+  if (legacy) {
+    console.log("Existing V1 config dialect detected; preserving plugin and /goal bridge. Use --native-v2 to migrate explicitly.")
+    return 1
+  }
+  return 2
 }
 
 let targetMajor: 1 | 2 = 2
@@ -168,13 +186,14 @@ async function main() {
     return
   }
 
-  targetMajor = installTargetMajor()
-  nativeGoalCommandMode = targetMajor === 2
-  await mkdir(configDir, { recursive: true })
   const existing: string[] = []
   for (const name of configCandidates) {
     if (await fileExists(join(configDir, name))) existing.push(name)
   }
+
+  targetMajor = await installTargetMajor(existing)
+  nativeGoalCommandMode = targetMajor === 2
+  await mkdir(configDir, { recursive: true })
 
   // With zero or one config file, preserve the original installer path exactly.
   if (existing.length <= 1) {

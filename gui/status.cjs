@@ -230,17 +230,18 @@ function StatusView(ctx,props) {
     if(!valid(data,ref)||data.schemaVersion!==2||typeof data.ready!=="boolean"||!Array.isArray(data.metrics)||!Array.isArray(data.items)||typeof data.token!=="string"||(data.ready&&!/^[a-f0-9]{64}$/.test(data.token)))throw Error("Invalid dashboard snapshot");
     return data;
   }
+  function lifecycleConnected(data){return data?.metrics?.some(m=>m.label==="Lifecycle"&&m.value==="Connected")===true;}
   function lock(){
     refresh.disabled=disposed||!selected||actionBusy;
     const goal=snapshot?.items?.find(item=>item.kind==="goal");
     const mutable=!!goal&&!["handed_off","handoff_pending"].includes(goal.status);
     root.querySelectorAll("[data-control]").forEach(n=>{
       const intent=n.dataset.intent;
-      n.disabled=actionBusy||!snapshot?.ready||(intent==="add"&&!!goal&&["handed_off","handoff_pending"].includes(goal.status))||(intent==="create"&&!!goal&&goal.status!=="completed")||
+      n.disabled=actionBusy||!snapshot?.ready||!lifecycleConnected(snapshot)||(intent==="add"&&!!goal&&["handed_off","handoff_pending"].includes(goal.status))||(intent==="create"&&!!goal&&goal.status!=="completed")||
         ((intent==="edit"||intent==="budget")&&!mutable);
     });
   }
-  const translations={State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Çalışıyor","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler","Last host progress":"Son host ilerlemesi","Stalled turns":"İlerlemesiz tur","Last progress note":"Son ilerleme notu","Retry recovery":"Yeniden deneme","Continuation pending":"Devam isteği bekliyor","Recorded Todo plan":"Kayıtlı Todo planı"};
+  const translations={Lifecycle:"Çalışma bağlantısı",State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Çalışıyor","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler","Last host progress":"Son host ilerlemesi","Stalled turns":"İlerlemesiz tur","Last progress note":"Son ilerleme notu","Retry recovery":"Yeniden deneme","Continuation pending":"Devam isteği bekliyor","Recorded Todo plan":"Kayıtlı Todo planı"};
   const statusLabels={active:"Aktif",paused:"Duraklatıldı",waiting_user:"Kullanıcı bekleniyor",blocked:"Engellendi",budget_limited:"Bütçe sınırı",usage_limited:"Kullanım sınırı",handoff_pending:"Devir bekliyor",handed_off:"Devredildi",completed:"Tamamlandı",pending:"Bekliyor",proven:"Kanıtlandı",failed:"Başarısız",unknown:"Bilinmiyor",queued:"Kuyrukta",activating:"Etkinleştiriliyor",recorded:"Kayıtlı",waiting:"Bekliyor",stale:"Eski kayıt"};
   const actionLabels={pause:["Pause","Duraklat"],resume:["Resume","Devam et"],clear:["Clear goal","Hedefi sil"],next:["Next goal","Sıradaki hedef"],now:["Run now","Şimdi çalıştır"],stop:["Stop / remove","Durdur / kaldır"]};
   function control(label,name,args,danger,expected){
@@ -253,7 +254,7 @@ function StatusView(ctx,props) {
     if(item.meta)card.append(el("p","sub",item.meta));if(item.detail)card.append(el("p","",item.detail));
     if(item.total>0){const bar=el("progress");bar.max=item.total;bar.value=Math.min(item.total,item.current);bar.setAttribute("aria-label",t("Recorded progress","Kayıtlı ilerleme"));card.append(bar,el("p","sub",item.current+" / "+item.total));}
     const actions=el("div","actions");
-    for(const action of item.actions??[]){
+    for(const action of lifecycleConnected(data)?item.actions??[]:[]){
       if(!Object.hasOwn(actionLabels,action))continue;
       if(KIND==="goal"&&!["pause","resume","clear"].includes(action))continue;
       if(KIND==="loop"&&!["pause","resume","now","stop"].includes(action))continue;
@@ -268,7 +269,7 @@ function StatusView(ctx,props) {
     const activityOpen=cards.querySelector("[data-activity]")?.open ?? true;
     snapshot=data;metrics.replaceChildren();cards.replaceChildren();output.textContent=data?.text??"";
     if(!data?.ready){connection.textContent=t("Detailed status unavailable; controls disabled.","Ayrıntılı durum alınamadı; kontroller kapalı.");lock();return;}
-    connection.textContent=t("Connected · ","Bağlı · ")+new Date().toLocaleTimeString();
+    connection.textContent=lifecycleConnected(data)?t("Connected · ","Bağlı · ")+new Date().toLocaleTimeString():t("Read-only status. GoalX lifecycle unavailable or not reported; check the matching plugin and reload OpenCode.","Salt okunur durum. GoalX çalışma bağlantısı yok veya bildirilmemiş; eklenti sürümünü kontrol edip OpenCode’u yeniden yükle.");
     for(const metric of data.metrics.slice(0,10)){
       const box=el("div","metric");box.append(el("span","sub",tr()?translations[metric.label]??metric.label:metric.label),el("strong","",metric.value));metrics.append(box);
     }
@@ -392,7 +393,7 @@ function StatusView(ctx,props) {
   async function execute(label,name,args,danger,expected){
     const ref=scope(), owner=selected;
     const stillCurrent=()=>selected===owner&&current(ref);
-    if(actionBusy||!stillCurrent()||!expected?.ready||!snapshot?.ready||snapshot.token!==expected.token)return;
+    if(actionBusy||!stillCurrent()||!expected?.ready||!snapshot?.ready||!lifecycleConnected(snapshot)||snapshot.token!==expected.token)return;
     // Cancel a read started before confirmation; it must not replace the confirmed snapshot.
     pending?.abort();pending=undefined;
     actionBusy=true;lock();
@@ -403,7 +404,7 @@ function StatusView(ctx,props) {
       const timeout=setTimeout(()=>controller.abort(),20000);
       try{
         const fresh=await getDashboard(ref,controller.signal);
-        if(!stillCurrent()||controller.signal.aborted||!fresh.ready||fresh.token!==expected.token)throw Error(t("State changed; refresh and retry.","Durum değişti; yenileyip tekrar dene."));
+        if(!stillCurrent()||controller.signal.aborted||!fresh.ready||!lifecycleConnected(fresh)||fresh.token!==expected.token)throw Error(t("State changed; refresh and retry.","Durum değişti; yenileyip tekrar dene."));
         const result=await withRequestSignal(controller.signal,()=>{
           if(!stillCurrent())throw Error(t("Session changed; command not sent.","Oturum değişti; komut gönderilmedi."));
           return ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal});

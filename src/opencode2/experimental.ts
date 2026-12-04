@@ -1222,6 +1222,14 @@ function addExperimentalTool(tools: any, name: string, definition: any): void {
 
 type NativeCleanup = () => Promise<void>
 
+export type GoalLifecycleHealth = "Initializing" | "Connected" | "Read-only" | "Unavailable"
+// Native setup and the optional status RPC share the same context identity.
+// A weak entry avoids retaining disposed host instances.
+const lifecycleHealthByContext = new WeakMap<OpenCode2ExperimentalContext, () => GoalLifecycleHealth>()
+export function getGoalLifecycleHealth(ctx: OpenCode2ExperimentalContext): GoalLifecycleHealth {
+  return lifecycleHealthByContext.get(ctx)?.() ?? "Initializing"
+}
+
 // A V2 host owns registrations, but it cannot run our returned cleanup when
 // setup rejects before returning it. Roll back our subscription/timers first
 // and preserve the original registration error.
@@ -1271,6 +1279,9 @@ export const OpenCode2GoalsExperimental = {
     }>()
     const lifecycleEnabled = directLifecycleEnabled(ctx)
     const autonomousEnabled = lifecycleEnabled && autonomousEnabledByConfig(ctx)
+    let setupReady = false
+    lifecycleHealthByContext.set(ctx, () => runtime.authorityLost ? "Unavailable" :
+      !lifecycleEnabled ? "Read-only" : !setupReady ? "Initializing" : "Connected")
     const verifierModel = await resolveOpenCode2VerifierModel(ctx)
     const semanticVerifier = createOpenCode2SemanticVerifierRuntime(
       ctx.session,
@@ -2612,6 +2623,10 @@ export const OpenCode2GoalsExperimental = {
         }
       })()
       void lifecycleTask.catch(() => undefined)
+    } else if (lifecycleEnabled) {
+      // Context hooks cannot reconstruct missed execution boundaries.
+      revokeEventAuthority()
+      lifecycleAbort.abort()
     }
 
     if (lifecycleEnabled) {
@@ -2950,7 +2965,8 @@ export const OpenCode2GoalsExperimental = {
       // remains gated by the exact-host evidence path.
     }
 
-    if (autonomousEnabled) {
+    setupReady = true
+    if (autonomousEnabled && !runtime.authorityLost) {
       const setupDirectory = firstString(ctx.location?.directory)
       if (setupDirectory) {
         queueMicrotask(() => {

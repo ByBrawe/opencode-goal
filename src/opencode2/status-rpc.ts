@@ -1,4 +1,6 @@
 import path from 'node:path'
+import { createHash } from 'node:crypto'
+import type { GoalLifecycleHealth } from './experimental.js'
 import { GoalStatusRpc } from '../status-rpc.js'
 import { formatGoalSidebar, readGoalPanel } from '../tui/format.js'
 
@@ -11,7 +13,7 @@ export type GoalStatusHost = {
 const unavailable = () => new Error('Goal status is unavailable for this session location.')
 const record = (value: unknown): Record<string, any> | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : undefined
 
-export async function registerGoalStatusRpc(ctx: GoalStatusHost): Promise<() => Promise<void>> {
+export async function registerGoalStatusRpc(ctx: GoalStatusHost, lifecycleHealth?: () => GoalLifecycleHealth): Promise<() => Promise<void>> {
   // Historical prototype hosts remain usable for lifecycle tests;
   // their missing RPC is not emulated by client-local filesystem reads.
   if (typeof ctx.rpc?.register !== 'function') return async () => {}
@@ -41,6 +43,7 @@ export async function registerGoalStatusRpc(ctx: GoalStatusHost): Promise<() => 
       try { text = formatGoalSidebar(actual, sessionID) }
       catch { text = 'OpenCode Goals\n! Goal storage unavailable' }
       if (closed || context?.signal?.aborted) throw unavailable()
+      if (lifecycleHealth) text = "Lifecycle: " + lifecycleHealth() + "\n" + text
       text = text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').slice(0, 4096)
       return { schemaVersion: 1, sessionID, directory: actual, text }
     },
@@ -49,8 +52,18 @@ export async function registerGoalStatusRpc(ctx: GoalStatusHost): Promise<() => 
       let panel: ReturnType<typeof readGoalPanel>
       try { panel = readGoalPanel(actual, sessionID) }
       catch { panel = { ready: false, token: "", metrics: [], items: [], text: "Goal storage unavailable" } }
-      const { text, ...snapshot } = panel
+      let { text, ...snapshot } = panel
       if (closed || context?.signal?.aborted) throw unavailable()
+      if (lifecycleHealth) {
+        const health = lifecycleHealth()
+        text = "Lifecycle: " + health + "\n" + text
+        snapshot = {
+          ...snapshot,
+          metrics: [{label: "Lifecycle", value: health}, ...snapshot.metrics.slice(0,9)],
+          items: health === "Connected" ? snapshot.items : snapshot.items.map(item => ({...item, actions: []})),
+          token: createHash("sha256").update(JSON.stringify([snapshot.token,health])).digest("hex"),
+        }
+      }
       return { schemaVersion: 2, sessionID, directory: actual, text: text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").slice(0,4096), ...snapshot }
     },
   })

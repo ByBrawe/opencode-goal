@@ -231,14 +231,15 @@ function StatusView(ctx,props) {
         ((intent==="edit"||intent==="budget")&&!mutable);
     });
   }
-  const translations={State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Çalışıyor","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler"};
+  const translations={State:"Durum",Requirements:"Gereksinimler",Turns:"Tur",Tokens:"Token",Cost:"Maliyet",Runtime:"Süre",Queued:"Kuyruk",Jobs:"İşler",Runnable:"Çalışabilir",Paused:"Duraklatıldı",Runs:"Çalışma",Failures:"Hata","In flight":"Çalışıyor","More requirements":"Diğer gereksinimler","More jobs":"Diğer işler","Last host progress":"Son host ilerlemesi","Stalled turns":"İlerlemesiz tur","Last progress note":"Son ilerleme notu","Retry recovery":"Yeniden deneme","Continuation pending":"Devam isteği bekliyor","Recorded Todo plan":"Kayıtlı Todo planı"};
+  const statusLabels={active:"Aktif",paused:"Duraklatıldı",waiting_user:"Kullanıcı bekleniyor",blocked:"Engellendi",budget_limited:"Bütçe sınırı",usage_limited:"Kullanım sınırı",handoff_pending:"Devir bekliyor",handed_off:"Devredildi",completed:"Tamamlandı",pending:"Bekliyor",proven:"Kanıtlandı",failed:"Başarısız",unknown:"Bilinmiyor",queued:"Kuyrukta",activating:"Etkinleştiriliyor",recorded:"Kayıtlı",waiting:"Bekliyor",stale:"Eski kayıt"};
   const actionLabels={pause:["Pause","Duraklat"],resume:["Resume","Devam et"],clear:["Clear goal","Hedefi sil"],next:["Next goal","Sıradaki hedef"],now:["Run now","Şimdi çalıştır"],stop:["Stop / remove","Durdur / kaldır"]};
   function control(label,name,args,danger,expected){
     const b=button(label,()=>execute(label,name,args,danger,expected),danger?"danger":"");b.dataset.control="1";return b;
   }
   function cardFor(item,data){
-    const card=el("article","item"),pill=el("span","pill",item.status);pill.dataset.state=item.status;
-    card.append(pill,el("strong","",item.title));
+    const card=el("article","item"),pill=el("span","pill",tr()?statusLabels[item.status]??item.status:item.status);pill.dataset.state=item.status;
+    card.append(pill,el("strong","",tr()&&item.kind==="activity"?translations[item.title]??item.title:item.title));
     if(item.meta)card.append(el("p","sub",item.meta));if(item.detail)card.append(el("p","",item.detail));
     if(item.total>0){const bar=el("progress");bar.max=item.total;bar.value=Math.min(item.total,item.current);bar.setAttribute("aria-label",t("Recorded progress","Kayıtlı ilerleme"));card.append(bar,el("p","sub",item.current+" / "+item.total));}
     const actions=el("div","actions");
@@ -253,7 +254,8 @@ function StatusView(ctx,props) {
     if(actions.childNodes.length)card.append(actions);return card;
   }
   function render(data){
-    const requirementsOpen=cards.querySelector("details")?.open ?? false;
+    const requirementsOpen=cards.querySelector("[data-requirements]")?.open ?? false;
+    const activityOpen=cards.querySelector("[data-activity]")?.open ?? true;
     snapshot=data;metrics.replaceChildren();cards.replaceChildren();output.textContent=data?.text??"";
     if(!data?.ready){connection.textContent=t("Detailed status unavailable; controls disabled.","Ayrıntılı durum alınamadı; kontroller kapalı.");lock();return;}
     connection.textContent=t("Connected · ","Bağlı · ")+new Date().toLocaleTimeString();
@@ -263,9 +265,15 @@ function StatusView(ctx,props) {
     const primary=data.items.filter(i=>i.kind===(KIND==="goal"?"goal":"job"));
     for(const item of primary)cards.append(cardFor(item,data));
     if(!primary.length)cards.append(el("p","sub",t(KIND==="goal"?"No live Goal.":"No Loop jobs.",KIND==="goal"?"Aktif hedef yok.":"Loop işi yok.")));
+    const activity=data.items.filter(i=>i.kind==="activity");
+    if(activity.length){
+      const section=el("details");section.dataset.activity="1";section.open=activityOpen;
+      section.append(el("summary","",t("Recorded activity","Kayıtlı çalışma bilgisi")),el("p","sub",t("Persisted observations, not live execution or completion proof.","Kayıtlı gözlemlerdir; canlı çalışma veya tamamlanma kanıtı değildir.")));
+      for(const item of activity)section.append(cardFor(item,data));cards.append(section);
+    }
     const requirements=data.items.filter(i=>i.kind==="requirement");
     if(requirements.length){
-      const section=el("details");section.open=requirementsOpen;section.append(el("summary","",t("Requirements","Gereksinimler")+" ("+requirements.length+")"));
+      const section=el("details");section.dataset.requirements="1";section.open=requirementsOpen;section.append(el("summary","",t("Requirements","Gereksinimler")+" ("+requirements.length+")"));
       for(const item of requirements)section.append(cardFor(item,data));cards.append(section);
     }
     const queue=data.items.filter(i=>i.kind==="queue");

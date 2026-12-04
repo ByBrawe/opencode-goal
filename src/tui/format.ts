@@ -28,10 +28,10 @@ function safeReadJson(root: string, file: string): ReadResult {
       try {
         stat = lstatSync(current)
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") break
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" }
         return { state: "invalid" }
       }
-      if (stat.isSymbolicLink()) return { state: "invalid" }
+      if (stat.isSymbolicLink() || (current === target ? !stat.isFile() : !stat.isDirectory())) return { state: "invalid" }
       const real = realpathSync(current)
       if (!isWithin(baseReal, real)) return { state: "invalid" }
     }
@@ -110,14 +110,16 @@ function validGoal(value: unknown, sessionID: string): value is {
     items?: Array<{ content?: string; status?: string }>
   }
   pendingContinuation?: boolean
-  infrastructureRecovery?: { kind?: string; attempt?: number; nextRetryAt?: number }
+  infrastructureRecovery?: { kind?: string; reason?: string; attempt?: number; nextRetryAt?: number }
   unitRotation?: { chainIndex?: number; currentUnit?: string; handoff?: { phase?: string } }
 } {
   if (!value || typeof value !== "object") return false
   const goal = value as any
   return goal.schemaVersion === 1 && goal.sessionID === sessionID && typeof goal.id === "string" && typeof goal.objective === "string" && typeof goal.status === "string"
     && (goal.completionMode === undefined || goal.completionMode === "verified" || goal.completionMode === "continuous")
-    && Array.isArray(goal.requirements)
+    && Array.isArray(goal.requirements) && goal.requirements.every((item: unknown) => item !== null && typeof item === "object" && !Array.isArray(item))
+    && (goal.progressNotes === undefined || (Array.isArray(goal.progressNotes) && goal.progressNotes.every((item: unknown) => item !== null && typeof item === "object" && !Array.isArray(item))))
+    && (goal.todoPlan?.items === undefined || (Array.isArray(goal.todoPlan.items) && goal.todoPlan.items.every((item: unknown) => item !== null && typeof item === "object" && !Array.isArray(item))))
 }
 
 function validSequence(value: unknown, sessionID: string): value is { sessionID: string; items: Array<{ id: string; objective: string; activating?: boolean }> } {
@@ -254,9 +256,30 @@ export function readGoalDashboard(root: string, sessionID: string) {
       {label:"Tokens",value:compactNumber(num(goal.usage?.tokens))+"/"+budgetValue(goal.budget?.maxTokens,compactNumber)},
       {label:"Cost",value:Math.max(0,finiteNumber(goal.usage?.cost)).toFixed(4)+"/"+budgetValue(goal.budget?.maxCost,v=>v.toFixed(4))},
       {label:"Runtime",value:compactDuration(num(goal.usage?.runtimeMs))+"/"+budgetValue(goal.budget?.maxRuntimeMs,compactDuration)})
+    const now = Date.now()
+    const notes = goal.progressNotes ?? []
+    const latest = notes.at(-1)
+    const hostProgress = [...notes].reverse().find(note => typeof note.summary === "string" && note.summary.startsWith("[host:"))
+    const timestamp = (value: unknown) => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 8.64e15 ? new Date(value).toISOString() : ""
+    metrics.push({label:"Last host progress",value:age(hostProgress?.time,now)},{label:"Stalled turns",value:String(num(goal.stalledTurns))})
     items.push({id:clean(goal.id,256),kind:"goal",title:clean(goal.objective),status:clean(goal.status,40),
       detail:clean(goal.stopReason||goal.progressNotes?.at(-1)?.summary||""),meta:clean((goal.completionMode??"verified")+" · r"+(goal.revision??"?")+(model?" · "+model:"")),
       current:proven,total:required.length,actions})
+    // At most four advisory cards, leaving room for 50 requirements and 25 queued goals.
+    // These are persisted observations, not live execution state or new proof.
+    const activity = (id: string,title: string,status: string,detail: unknown,meta: unknown) =>
+      items.push({id,kind:"activity",title,status,detail:clean(detail),meta:clean(meta),current:0,total:0,actions:[]})
+    if (hostProgress) activity("activity:host","Last host progress","recorded",hostProgress.summary,timestamp(hostProgress.time))
+    if (latest && latest !== hostProgress) activity("activity:note","Last progress note","recorded",latest.summary,[timestamp(latest.time),latest.next && "Next: "+latest.next].filter(Boolean).join(" · "))
+    const recovery = goal.infrastructureRecovery
+    if (recovery?.kind) activity("activity:recovery","Retry recovery","waiting",recovery.reason,[recovery.kind,"Attempt "+num(recovery.attempt),timestamp(recovery.nextRetryAt) && "Retry at "+timestamp(recovery.nextRetryAt)].filter(Boolean).join(" · "))
+    else if (goal.pendingContinuation) activity("activity:continuation","Continuation pending","pending","Persisted continuation marker; not proof of a running model.","")
+    const todo = goal.todoPlan
+    if (todo && typeof todo.total === "number") {
+      const fresh = todo.goalRevision === goal.revision
+      const active = todo.items?.find(item => item.status === "in_progress")
+      activity("activity:todo","Recorded Todo plan",fresh?"recorded":"stale",active?.content??"",num(todo.completed)+"/"+num(todo.total)+" done · "+num(todo.inProgress)+" active · "+num(todo.pending)+" pending · "+timestamp(todo.observedAt))
+    }
     for (const [index,raw] of goal.requirements.slice(0,50).entries()) {
       if (!raw || typeof raw !== "object") continue
       const item = raw as {text?:unknown;status?:unknown;required?:boolean;verification?:unknown}

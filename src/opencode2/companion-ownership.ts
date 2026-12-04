@@ -1,0 +1,109 @@
+import { lstat, readFile } from "node:fs/promises"
+import path from "node:path"
+
+type PeerHost = {
+  app?: { version?: string }
+  location?: { directory?: string }
+  rpc?: unknown
+}
+type PeerClient = Record<string, (input: {sessionID:string}, options?: {signal:AbortSignal}) => Promise<unknown>>
+const record = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+const input = {type:"object",additionalProperties:false,properties:{sessionID:{type:"string",minLength:1,maxLength:256}},required:["sessionID"]}
+const nativeGoal = {id:"opencode.goal",methods:{get:{input,output:{anyOf:[{type:"null"},{type:"object"}]}}},events:{}}
+const loopReservation = {id:"bybrawe-opencode-loop-status",methods:{reservation:{input,output:{
+  type:"object",additionalProperties:false,properties:{schemaVersion:{type:"integer",const:1},sessionID:{type:"string"},directory:{type:"string"},reserved:{type:"boolean"},reason:{type:"string",maxLength:100}},
+  required:["schemaVersion","sessionID","directory","reserved","reason"],
+}}},events:{}}
+
+function supportsNativeGoal(version: string): boolean {
+  const match = version.match(/(?:^|[^0-9])(\d+)\.(\d+)\.(\d+)(?:$|[^0-9])/)
+  if (!match) return true
+  const [major,minor,patch] = match.slice(1).map(Number)
+  return major! > 2 || (major === 2 && (minor! > 2 || (minor === 2 && patch! >= 1)))
+}
+function rpcUnavailable(error: unknown): boolean {
+  const item = record(error)
+  return item?.type === "rpc.unavailable" || record(item?.data)?.type === "rpc.unavailable" ||
+    record(item?.error)?.type === "rpc.unavailable"
+}
+async function readPeer(ctx: PeerHost, definition: object, method: string, sessionID: string): Promise<unknown> {
+  const rpc = ctx.rpc as (definition: object) => PeerClient
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 3000)
+  try {
+    return await rpc.call(ctx, definition)[method]!({sessionID}, {signal:controller.signal})
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** Older Loop versions have no reservation RPC. Only inspect their exact
+ * session shard, never mutate it or install/load the other plugin. Uncertain
+ * admitted work is not an idle session. Ordinary inactive jobs do not block.
+ */
+async function legacyLoopAdmission(directory: string, sessionID: string): Promise<string | undefined> {
+  if (!/^[A-Za-z0-9_.-]{1,80}$/.test(sessionID) || sessionID === "." || sessionID === "..") return "Loop session identity could not be checked."
+  let file = path.resolve(directory)
+  try {
+    const parts = [".opencode","opencode-loop",sessionID+".json"]
+    for (const [index, part] of parts.entries()) {
+      file = path.join(file, part)
+      const stat = await lstat(file)
+      if (stat.isSymbolicLink() || (index < 2 ? !stat.isDirectory() : !stat.isFile() || stat.size > 8_000_000)) {
+        return "Loop admission storage could not be verified."
+      }
+    }
+    const value = record(JSON.parse(await readFile(file,"utf8")))
+    if (!Array.isArray(value?.jobs) || value.jobs.some(job => !record(job))) return "Loop admission storage could not be verified."
+    if (value.jobs.some(job => Boolean(record(job)?.v2Run))) return "Loop has an unresolved admission in this session."
+    return undefined
+  } catch (error) {
+    if (record(error)?.code === "ENOENT") return undefined
+    return "Loop admission storage could not be verified."
+  }
+}
+
+export function actionNeedsCompanionCheck(action: string): boolean {
+  // Pause/edit/clear may interrupt a native execution. A budget patch or
+  // queue activation can re-arm a previously stopped Goal.
+  return ["create","edit","resume","pause","clear","next","budget","restore"].includes(action)
+}
+
+export async function companionReservation(ctx: PeerHost, directory: string, sessionID: string): Promise<string | undefined> {
+  const rpc = typeof ctx.rpc === "function"
+  const knownVersion = typeof ctx.app?.version === "string" ? ctx.app.version : ""
+  if (rpc && ctx.location?.directory && path.relative(path.resolve(ctx.location.directory), path.resolve(directory)) !== "") {
+    return "This plugin instance cannot verify companion ownership in the session's current location."
+  }
+  if ((rpc || knownVersion) && supportsNativeGoal(knownVersion)) {
+    if (!rpc) return "Native Goal ownership could not be checked."
+    try {
+      const goal = await readPeer(ctx,nativeGoal,"get",sessionID)
+      if (goal !== null && record(goal)?.status !== "complete") return "OpenCode's built-in /goal reserves this session."
+    } catch {
+      // The 2.4 catalog can be partial while plugins activate. Unknown or
+      // unavailable native RPC is not proof that /goal is absent.
+      return "Native /goal ownership is unavailable; check the server plugin state."
+    }
+  }
+  if (rpc) {
+    try {
+      const result = record(await readPeer(ctx,loopReservation,"reservation",sessionID))
+      if (result?.schemaVersion !== 1 || result.sessionID !== sessionID ||
+          typeof result.directory !== "string" || path.relative(path.resolve(directory),path.resolve(result.directory)) !== "" ||
+          typeof result.reserved !== "boolean") return "Loop admission status could not be verified."
+      return result.reserved ? "Loop owns or has unresolved work in this session." : undefined
+    } catch (error) {
+      if (!rpcUnavailable(error)) return "Loop admission status could not be verified."
+      // An optional, independently installed plugin may not exist, or may
+      // still be an older version without this RPC. Inspect the durable shard.
+    }
+  }
+  return legacyLoopAdmission(directory,sessionID)
+}
+
+export async function requireCompanionIdle(ctx: PeerHost, directory: string, sessionID: string): Promise<void> {
+  const reason = await companionReservation(ctx,directory,sessionID)
+  if (reason) throw new Error(reason+" Stop/review the other owner first or use a separate session. No GoalX lifecycle command was dispatched.")
+}

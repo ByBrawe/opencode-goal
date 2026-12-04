@@ -1,4 +1,5 @@
 import path from "node:path"
+import { actionNeedsCompanionCheck, companionReservation, requireCompanionIdle } from "./companion-ownership.js"
 import { createGoal, editGoal, pauseGoal, resumeGoal } from "../domain/goal.js"
 import type { GoalState } from "../domain/types.js"
 import { GoalStore, mutateGoal } from "../persistence/store.js"
@@ -85,6 +86,8 @@ const V2_READ_ONLY_NOTICE =
 type UnknownRecord = Record<string, unknown>
 
 export interface OpenCode2ExperimentalContext {
+  app?: { version?: string }
+  rpc?: unknown
   location?: { directory?: string }
   options?: Readonly<UnknownRecord>
   event?: {
@@ -772,6 +775,7 @@ async function applyAuthorizedGoalMutation(
     throw new Error("OpenCode Goals V2 direct lifecycle capability workspace changed before persistence; no Goal state was changed.")
   }
 
+  if (actionNeedsCompanionCheck(parsed.action)) await requireCompanionIdle(ctx, directory, sessionID)
   const store = new GoalStore(directory, { onTransition: createGoalTransitionNotifier(directory) })
   let goal = await store.load(sessionID)
   assertDirectLifecycleSessionMutable(goal, parsed.action)
@@ -962,6 +966,8 @@ export async function executeOpenCode2DirectGoalCommand(
     ))
     return { action: parsed.action, goal, dispatched: false }
   }
+
+  if (actionNeedsCompanionCheck(parsed.action)) await requireCompanionIdle(ctx, directory, input.sessionID)
 
   if ((parsed.action === "create" || parsed.action === "edit") && !parsed.objective) {
     throw new Error('Usage: /goalx <objective> [--accept "criterion"] [--check "command"]')
@@ -1530,7 +1536,7 @@ export const OpenCode2GoalsExperimental = {
       let messageID = ""
       let resumeOwnsSlot = false
       try {
-        const { goal } = await coordinatorGoal(sessionID)
+        const { directory, store, goal } = await coordinatorGoal(sessionID)
         if (
           lifecycleAbort.signal.aborted
           || !goal
@@ -1541,6 +1547,20 @@ export const OpenCode2GoalsExperimental = {
           || budgetLimitHits(goal.usage, goal.budget).length > 0
           || Boolean(goal.infrastructureRecovery?.nextRetryAt && goal.infrastructureRecovery.nextRetryAt > Date.now())
         ) return
+
+        const companion = await companionReservation(ctx, directory, sessionID)
+        if (lifecycleAbort.signal.aborted) return
+        if (companion) {
+          await mutateGoal(store, sessionID, latest => {
+            if (lifecycleAbort.signal.aborted || latest.id !== goal.id || latest.revision !== goal.revision || latest.status !== "active") return null
+            return pauseGoal(latest, companion + " Use a separate session or resolve the other owner, then /goalx resume.")
+          })
+          forgetBackgroundContinuation(sessionID)
+          return
+        }
+        // The peer RPC is asynchronous; never dispatch a superseded revision.
+        const refreshed = await store.load(sessionID)
+        if (lifecycleAbort.signal.aborted || !refreshed || refreshed.id !== goal.id || refreshed.revision !== goal.revision || refreshed.status !== "active") return
 
         if (backgroundPending.has(sessionID)) {
           // This is already an authorized continuation, not a new grant of
@@ -1642,6 +1662,7 @@ export const OpenCode2GoalsExperimental = {
       target: GoalState,
     ): Promise<GoalState> => {
       if (lifecycleAbort.signal.aborted) throw new Error("Native Goal handoff is disposed")
+      await requireCompanionIdle(ctx, directory, target.sessionID)
       const handoff = target.unitRotation?.handoff
       const messageID = unitHandoffMessageID(target)
       if (!handoff || !messageID || typeof ctx.session.prompt !== "function") {

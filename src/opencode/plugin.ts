@@ -422,9 +422,9 @@ export default async function OpenCodeGoalPlugin(input: any, options: OpenCodeGo
             model: event.model,
             autoCompaction: hostAutoCompaction,
             ...(hostCompactionReserved !== undefined ? { compactionReserved: hostCompactionReserved } : {}),
-          }))
+          })
           return next === goal ? null : next
-        })
+        }))
       })
     },
 

@@ -993,6 +993,9 @@ export async function executeOpenCode2DirectGoalCommand(
 
   if (OPENCODE2_EXTRA_MUTATION_ACTIONS.has(parsed.action)) {
     await interruptBeforeDirectMutation(ctx, input.sessionID, parsed.action)
+    // The preceding host calls can race with a location move or peer admission.
+    await loadDirectGoal(ctx, input.sessionID, directory)
+    if (actionNeedsCompanionCheck(parsed.action)) await requireCompanionIdle(ctx, directory, input.sessionID)
     const applied = await applyOpenCode2ControlPlaneMutation(directory, input.sessionID, parsed)
     if (!applied) {
       throw new Error(`OpenCode Goals V2 direct admin command did not handle /goalx ${parsed.action}. No Goal state was changed.`)
@@ -1302,7 +1305,7 @@ export const OpenCode2GoalsExperimental = {
               return pauseGoal(latest, "No host-observed wake or child activity for 15 minutes while waiting on background work. Background work was not interrupted; inspect it and use /goalx resume.")
             })
             if (deferredBackground.get(sessionID) !== expected || backgroundWaitTimers.has(sessionID)) return
-            if (result?.goal.status === "active" && runtime.activeExecutionGenerationBySession.has(sessionID)) {
+            if (result?.goal.status === "active" && (runtime.activeExecutionGenerationBySession.has(sessionID) || autonomousDispatching.has(sessionID))) {
               watchBackgroundContinuation(sessionID)
               return
             }
@@ -2620,15 +2623,23 @@ export const OpenCode2GoalsExperimental = {
         // Descendant-owned jobs do not reliably wake their ancestor. Only
         // wait for jobs that the host says are owned by this exact session.
         const owned = item.background.map(record).filter((job) => job?.sessionID === sessionID)
+        const wasPending = backgroundPending.has(sessionID)
+        const previousChildren = backgroundChildren.get(sessionID) ?? new Set<string>()
+        const children = new Set(owned.flatMap((job) =>
+          job?.kind === "subagent" && typeof job.childSessionID === "string" ? [job.childSessionID] : []))
         if (owned.length) {
           backgroundPending.add(sessionID)
-          backgroundChildren.set(sessionID, new Set(owned.flatMap((job) =>
-            job?.kind === "subagent" && typeof job.childSessionID === "string" ? [job.childSessionID] : [])))
+          backgroundChildren.set(sessionID, children)
         } else {
           backgroundPending.delete(sessionID)
           backgroundChildren.delete(sessionID)
         }
-        if (deferredBackground.has(sessionID)) watchBackgroundContinuation(sessionID)
+        // Repeated identical idle snapshots are not progress. Otherwise a
+        // stalled shell/subagent can indefinitely postpone the watchdog.
+        const changed = wasPending !== (owned.length > 0)
+          || previousChildren.size !== children.size
+          || [...children].some(child => !previousChildren.has(child))
+        if (changed && deferredBackground.has(sessionID)) watchBackgroundContinuation(sessionID)
         // No prompt or filesystem operation inside the idle hook.
       })
     } catch {

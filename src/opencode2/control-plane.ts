@@ -14,7 +14,7 @@ import { formatGoalSequence } from "../opencode/sequence.js"
 import { createGoalTransitionNotifier } from "../opencode/notify.js"
 import { diagnoseGoalStorage } from "../persistence/diagnostics.js"
 import { GoalSequenceStore } from "../persistence/sequence-store.js"
-import { GoalStore } from "../persistence/store.js"
+import { GoalStore, mutateGoal } from "../persistence/store.js"
 import { applyGoalBudget } from "../runtime/accounting.js"
 
 export type OpenCode2ControlPlaneResult = {
@@ -122,13 +122,20 @@ export async function applyOpenCode2ControlPlaneMutation(
     if (!Object.keys(patch).length) {
       return { goal, message: formatDetailedGoalStatus(goal), kickoff: false }
     }
-    const beforeStatus = goal.status
-    const next = applyGoalBudget(goal, patch)
-    await store.save(next)
+    // Telemetry may update usage during this command. Retry stale writes
+    // against the latest usage, but never apply an old patch to a new revision.
+    let beforeStatus = goal.status
+    const result = await mutateGoal(store, sessionID, latest => {
+      if (latest.id !== goal.id || latest.revision !== goal.revision
+        || ["handoff_pending", "handed_off"].includes(latest.status)) return null
+      beforeStatus = latest.status
+      return applyGoalBudget(latest, patch)
+    })
+    if (!result?.wrote) throw new Error("Goal changed before the budget update; refresh and retry.")
     return {
-      goal: next,
-      message: `Goal budget updated.\n${formatDetailedGoalStatus(next)}`,
-      kickoff: beforeStatus === "budget_limited" && next.status === "active",
+      goal: result.goal,
+      message: `Goal budget updated.\n${formatDetailedGoalStatus(result.goal)}`,
+      kickoff: beforeStatus === "budget_limited" && result.goal.status === "active",
     }
   }
 

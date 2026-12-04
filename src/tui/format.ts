@@ -239,7 +239,7 @@ export function readGoalDashboard(root: string, sessionID: string) {
   const metrics: Array<{ label: string; value: string }> = []
   const items: Array<{ id: string; kind: string; title: string; status: string; detail: string; meta: string; current: number; total: number; actions: string[] }> = []
   const queued = queue?.items ?? []
-  const token = createHash("sha256").update(JSON.stringify([ready, goal?.id, goal?.revision, goal?.status, goal?.objective, queued.map(i => [i.id,i.activating,i.objective])])).digest("hex")
+  const token = createHash("sha256").update(JSON.stringify([ready, goal?.id, goal?.revision, goal?.status, goal?.objective, goal?.completionMode, goal?.budget, queued.map(i => [i.id,i.activating,i.objective])])).digest("hex")
   if (!ready) return {ready,token,metrics,items}
   if (goal) {
     const required = goal.requirements.filter(item => item && item.required !== false)
@@ -253,7 +253,7 @@ export function readGoalDashboard(root: string, sessionID: string) {
       {label:"Turns",value:num(goal.usage?.turns)+"/"+budgetValue(goal.budget?.maxTurns,compactNumber)},
       {label:"Tokens",value:compactNumber(num(goal.usage?.tokens))+"/"+budgetValue(goal.budget?.maxTokens,compactNumber)},
       {label:"Cost",value:Math.max(0,finiteNumber(goal.usage?.cost)).toFixed(4)+"/"+budgetValue(goal.budget?.maxCost,v=>v.toFixed(4))},
-      {label:"Runtime",value:compactDuration(num(goal.usage?.runtimeMs))})
+      {label:"Runtime",value:compactDuration(num(goal.usage?.runtimeMs))+"/"+budgetValue(goal.budget?.maxRuntimeMs,compactDuration)})
     items.push({id:clean(goal.id,256),kind:"goal",title:clean(goal.objective),status:clean(goal.status,40),
       detail:clean(goal.stopReason||goal.progressNotes?.at(-1)?.summary||""),meta:clean((goal.completionMode??"verified")+" · r"+(goal.revision??"?")+(model?" · "+model:"")),
       current:proven,total:required.length,actions})

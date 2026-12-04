@@ -33,7 +33,8 @@
     "./api": {
       "types": "./dist/api.d.ts",
       "import": "./dist/api.js"
-    }
+    },
+    "./gui-experimental": "./gui/status.cjs"
   },
   "bin": {
     "opencode-goal": "bin/opencode-goal.js"
@@ -56,7 +57,8 @@
     "docs/releases/1.3.48.md",
     "docs/releases/1.3.49.md",
     "docs/releases/CHANGELOG-through-1.3.38.md",
-    "docs/releases/1.3.50.md"
+    "docs/releases/1.3.50.md",
+    "gui/"
   ],
   "repository": {
     "type": "git",

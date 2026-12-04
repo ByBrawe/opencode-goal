@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { promises as fs } from "node:fs"
 import path from "node:path"
 import type { EvidenceRecord, GoalState } from "../domain/types.js"
-import type { SemanticEvidenceRef, SemanticRequirementResult } from "./semantic.js"
+import type { SemanticEvidenceRef, SemanticFileSnapshot, SemanticRequirementResult } from "./semantic.js"
 import { explicitFileTargets, requestsDeletion } from "./semantic-targets.js"
 
 export const DEFAULT_VERIFIER_TIMEOUT_MS = 60_000
@@ -267,6 +267,7 @@ export async function corroborateSemanticVerifierEvidence(
       evidence.push({ path: evidencePath, quote, sha256: cached.sha256 })
     }
     const normalizedHostEvidenceIDs = [...hostEvidenceIDs]
+    const hostFileSnapshots: SemanticFileSnapshot[] = []
     for (const id of normalizedHostEvidenceIDs) {
       const hostEvidence = hostEvidenceByID.get(id)
       if (!hostEvidence || hostEvidence.goalRevision !== goal.revision || hostEvidence.trust !== "host" || hostEvidence.passed !== true) {
@@ -279,12 +280,62 @@ export async function corroborateSemanticVerifierEvidence(
         if (hostEvidence.kind !== "file" || !hostEvidence.source || !await hostVerifiedAbsence(root, hostEvidence.source)) {
           throw new Error("host-verified deletion target is no longer absent: " + (hostEvidence.source || id))
         }
+        hostFileSnapshots.push({ path: hostEvidence.source, absent: true })
+      } else if (hostEvidence.kind === "file") {
+        const expected = hostEvidence.metadata?.sha256
+        if (!hostEvidence.source || typeof expected !== "string" || !/^[a-f0-9]{64}$/i.test(expected)) {
+          throw new Error("host file evidence has no verifiable content digest: " + id)
+        }
+        const current = await readCurrentFile(resolveInside(root, hostEvidence.source))
+        if (current.sha256 !== expected) throw new Error("host file evidence changed: " + hostEvidence.source)
+        hostFileSnapshots.push({ path: hostEvidence.source, sha256: expected })
       }
     }
     if (result.verdict === "proven" && evidence.length === 0 && normalizedHostEvidenceIDs.length === 0) {
       throw new Error("proven semantic requirement lacks current corroborated evidence")
     }
-    output.push({ ...result, evidence, hostEvidenceIDs: normalizedHostEvidenceIDs })
+    output.push({ ...result, evidence, hostEvidenceIDs: normalizedHostEvidenceIDs, hostFileSnapshots })
   }
   return output
+}
+
+/** Re-read every current verifier file/absence snapshot just before native
+ * completion. A changed or unreadable artifact triggers a fresh audit, not done.
+ * Non-file proofs (for example host-observed runtime counts) remain supported.
+ */
+export async function semanticFileSnapshotsCurrent(root: string, goal: GoalState): Promise<boolean> {
+  const checked = new Map<string, string>()
+  try {
+    for (const requirement of goal.requirements) {
+      if (!requirement.required || requirement.verification !== "semantic" || requirement.status !== "proven") continue
+      for (const id of requirement.evidenceIDs) {
+        const evidence = goal.evidence.find((item) => item.id === id)
+        if (!evidence || evidence.goalRevision !== goal.revision || evidence.trust !== "verifier" ||
+            evidence.passed !== true || !evidence.requirementIDs.includes(requirement.id)) continue
+        const encoded = evidence.metadata?.fileSnapshots
+        if (typeof encoded !== "string") return false
+        const snapshots: unknown = JSON.parse(encoded)
+        if (!Array.isArray(snapshots)) return false
+        for (const item of snapshots) {
+          if (!item || typeof item.path !== "string") return false
+          if (item.absent === true) {
+            if (!await hostVerifiedAbsence(root, item.path)) return false
+            continue
+          }
+          if (typeof item.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(item.sha256)) return false
+          const absolute = resolveInside(root, item.path)
+          let digest = checked.get(absolute)
+          if (!digest) {
+            if (!(await fs.stat(absolute)).isFile()) return false
+            digest = createHash("sha256").update(await fs.readFile(absolute, "utf8")).digest("hex")
+            checked.set(absolute, digest)
+          }
+          if (digest !== item.sha256) return false
+        }
+      }
+    }
+    return true
+  } catch {
+    return false
+  }
 }

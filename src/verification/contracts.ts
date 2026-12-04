@@ -20,9 +20,15 @@ export async function verifyDeclaredFiles(goal: GoalState, root: string): Promis
   return next
 }
 
-/** Stable pass/fail identity for declared file contracts after a re-read. */
+/** Compare content snapshots as well as pass/fail status, ignoring evidence IDs/times. */
 export function fileRequirementOutcomes(goal: GoalState): string {
   return JSON.stringify(goal.requirements
     .filter((item) => item.verification === "file")
-    .map((item) => [item.id, item.status]))
+    .map((item) => {
+      const evidence = [...goal.evidence].reverse().find((entry) =>
+        entry.goalRevision === goal.revision && entry.trust === "host" && entry.kind === "file"
+        && entry.source === item.file && entry.requirementIDs.includes(item.id))
+      return [item.id, item.status, evidence?.passed ?? null, evidence?.metadata?.sha256 ?? null,
+        evidence?.metadata?.exists ?? null, evidence?.metadata?.regularFile ?? null]
+    }))
 }

@@ -472,3 +472,5 @@ MIT
 ### OpenCode 2.4.4 SDK migration (unreleased)
 
 The source targets `@opencode/plugin@2.4.4` and OpenTUI 0.9.12 (optional UI peers now require at least 0.8). Native Goal continuations use the optional experimental idle snapshot to defer admission while the same session owns background jobs. A later successful execution may resume only the still-matching Goal revision; foreground input and failures invalidate deferred wakes. Descendant-owned work is informational in the host contract. Deferred wakes are in-memory, not a persistent watchdog. Real host, build and package validation remain pending; no npm release is implied.
+
+Completion hardening (unreleased): a proven requirement must link back to an explicit passing, current-revision evidence record. File/command contracts require the matching host result; native verified completion compares declared file digests and rechecks semantic verifier file/absence snapshots before persisting completion. This reduces stale-artifact acceptance; it does not prove that every semantic verdict is correct or prevent workspace changes after the final read.

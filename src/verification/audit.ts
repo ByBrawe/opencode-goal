@@ -41,7 +41,13 @@ export function auditCompletion(goal: GoalState): CompletionAudit {
     const currentEvidence = requirement.evidenceIDs
       .map((id) => goal.evidence.find((item) => item.id === id))
       .filter((item): item is NonNullable<typeof item> => Boolean(item))
-      .filter((item) => item.goalRevision === goal.revision && item.trust !== "agent" && item.passed !== false)
+      .filter((item) => {
+        if (item.goalRevision !== goal.revision || item.passed !== true || item.trust === "agent" ||
+            item.kind === "agent_note" || !item.requirementIDs.includes(requirement.id)) return false
+        if (requirement.verification === "command") return item.trust === "host" && item.kind === "command" && item.source === requirement.command
+        if (requirement.verification === "file") return item.trust === "host" && item.kind === "file" && item.source === requirement.file
+        return item.trust === "verifier" || item.trust === "user"
+      })
     if (currentEvidence.length === 0) {
       missingRequirementIDs.push(requirement.id)
       reasons.push(`requirement has no current trusted evidence: ${requirement.text}`)

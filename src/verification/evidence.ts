@@ -124,7 +124,7 @@ export function proveRequirementsFromEvidence(goal: GoalState, evidenceID: strin
   if (!evidence) throw new Error("evidence not found")
   if (evidence.goalRevision !== goal.revision) throw new Error("stale evidence cannot prove the current goal revision")
   if (evidence.trust === "agent") throw new Error("agent-authored evidence cannot prove a requirement")
-  if (evidence.passed === false) throw new Error("failed evidence cannot prove a requirement")
+  if (evidence.passed !== true || evidence.trust !== "host") throw new Error("a passing host result is required to prove a file or command contract")
   if (evidence.requirementIDs.length === 0) throw new Error("evidence is not linked to a requirement")
 
   let changed = false

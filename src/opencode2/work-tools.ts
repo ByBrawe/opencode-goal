@@ -12,7 +12,7 @@ import {
   createGoalTransitionNotifier,
   notifyGoal,
 } from "../opencode/notify.js"
-import { SemanticVerifierUnavailableError } from "../verification/verifier-evidence.js"
+import { SemanticVerifierUnavailableError, semanticFileSnapshotsCurrent } from "../verification/verifier-evidence.js"
 import type { OpenCode2AutonomousRuntime, OpenCode2GoalExecutionOwner } from "./autonomous-runtime.js"
 
 export const OPENCODE2_GOAL_WORK_TOOLS = [
@@ -360,10 +360,13 @@ export function createOpenCode2GoalWorkTools(input: {
                 return null
               }
               const refreshedFiles = await verifyDeclaredFiles(latest, directory)
-              if (fileRequirementOutcomes(refreshedFiles) !== fileRequirementOutcomes(verified)) {
+              if (fileRequirementOutcomes(refreshedFiles) !== fileRequirementOutcomes(verified)
+                || !await semanticFileSnapshotsCurrent(directory, verified)) {
                 changed = true
                 return null
               }
+              // The asynchronous file re-read is another steering boundary.
+              if (currentSteeringEpoch(id) !== startingEpoch || !ownerFor(id, latest)) return null
               const merged = settleCurrentProgress(mergeAuditEvaluation(latest, verified))
               completed = completeGoal(merged, String(args?.summary ?? ""))
               return completed.goal

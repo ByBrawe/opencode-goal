@@ -10,12 +10,16 @@ export interface SemanticEvidenceRef {
   sha256?: string
 }
 
+export type SemanticFileSnapshot = { path: string; sha256: string } | { path: string; absent: true }
+
 export interface SemanticRequirementResult {
   requirementID: string
   verdict: SemanticVerdict
   reason: string
   evidence: SemanticEvidenceRef[]
   hostEvidenceIDs: string[]
+  /** Populated by host corroboration, not by the verifier tool. */
+  hostFileSnapshots?: SemanticFileSnapshot[]
 }
 
 function statusForVerdict(verdict: SemanticVerdict): RequirementStatus {
@@ -60,7 +64,15 @@ export function applySemanticVerifierResults(
       requirementIDs: [result.requirementID],
       source: "semantic-verifier",
       ...(result.verdict === "unknown" ? {} : { passed: result.verdict === "proven" }),
-      metadata: { verdict: result.verdict, evidenceCount: refs.length },
+      metadata: {
+        verdict: result.verdict,
+        evidenceCount: refs.length,
+        hostEvidenceIDs: JSON.stringify(hostEvidenceIDs),
+        fileSnapshots: JSON.stringify([
+          ...evidenceItems.map((item) => ({ path: item.path, sha256: item.sha256 ?? "" })),
+          ...(result.hostFileSnapshots ?? []),
+        ]),
+      },
     }
     const candidate: GoalState = {
       ...next,

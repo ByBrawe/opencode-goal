@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { GoalStatusRpc } from '../status-rpc.js'
-import { formatGoalSidebar, readGoalDashboard } from '../tui/format.js'
+import { formatGoalSidebar, readGoalPanel } from '../tui/format.js'
 
 export type GoalStatusHost = {
   location?: { directory?: string; workspaceID?: string }
@@ -23,9 +23,9 @@ export async function registerGoalStatusRpc(ctx: GoalStatusHost): Promise<() => 
       const request = record(input)
       const sessionID = request?.sessionID
       if (!request || Object.keys(request).some((key) => key !== 'sessionID') || typeof sessionID !== 'string' || !sessionID || sessionID.length > 256) throw unavailable()
-      if (closed || context.signal?.aborted) throw unavailable()
+      if (closed || context?.signal?.aborted) throw unavailable()
       const session = record(await ctx.session.get({ sessionID }))
-      if (closed || context.signal?.aborted || session?.id !== sessionID) throw unavailable()
+      if (closed || context?.signal?.aborted || session?.id !== sessionID) throw unavailable()
       const location = record(session?.location)
       const actual = location?.directory
       if (typeof actual !== 'string' || !path.isAbsolute(actual) || path.relative(path.resolve(directory), path.resolve(actual)) !== '') throw unavailable()
@@ -40,16 +40,17 @@ export async function registerGoalStatusRpc(ctx: GoalStatusHost): Promise<() => 
       let text: string
       try { text = formatGoalSidebar(actual, sessionID) }
       catch { text = 'OpenCode Goals\n! Goal storage unavailable' }
+      if (closed || context?.signal?.aborted) throw unavailable()
       text = text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '').slice(0, 4096)
       return { schemaVersion: 1, sessionID, directory: actual, text }
     },
     dashboard: async (input, context) => {
       const { sessionID, actual } = await resolve(input, context)
-      let snapshot: ReturnType<typeof readGoalDashboard>
-      let text = ""
-      try { snapshot = readGoalDashboard(actual, sessionID); text = formatGoalSidebar(actual, sessionID) }
-      catch { snapshot = { ready: false, token: "", metrics: [], items: [] }; text = "Goal storage unavailable" }
-      if (closed || context.signal?.aborted) throw unavailable()
+      let panel: ReturnType<typeof readGoalPanel>
+      try { panel = readGoalPanel(actual, sessionID) }
+      catch { panel = { ready: false, token: "", metrics: [], items: [], text: "Goal storage unavailable" } }
+      const { text, ...snapshot } = panel
+      if (closed || context?.signal?.aborted) throw unavailable()
       return { schemaVersion: 2, sessionID, directory: actual, text: text.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "").slice(0,4096), ...snapshot }
     },
   })

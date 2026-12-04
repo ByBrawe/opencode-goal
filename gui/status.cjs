@@ -227,7 +227,7 @@ function StatusView(ctx,props) {
   }
   async function getDashboard(ref,signal){
     const data=await withRequestSignal(signal,()=>ref.client.rpc(STATUS_RPC).dashboard({sessionID:ref.id},rpcOptions(ref,signal)));
-    if(!valid(data,ref)||data.schemaVersion!==2||!Array.isArray(data.metrics)||!Array.isArray(data.items)||typeof data.token!=="string")throw Error("Invalid dashboard snapshot");
+    if(!valid(data,ref)||data.schemaVersion!==2||typeof data.ready!=="boolean"||!Array.isArray(data.metrics)||!Array.isArray(data.items)||typeof data.token!=="string"||(data.ready&&!/^[a-f0-9]{64}$/.test(data.token)))throw Error("Invalid dashboard snapshot");
     return data;
   }
   function lock(){
@@ -314,7 +314,7 @@ function StatusView(ctx,props) {
       }
     }
     const live=primary[0];
-    const identity=JSON.stringify(live?[live.id,live.meta.split(" · ").slice(0,2)]:[]);
+    const identity=JSON.stringify(live?[live.id,String(live.meta??"").split(" · ").slice(0,2)]:[]);
     if(formIdentity!==identity){
       const hadForm=Boolean(formHost.firstChild);
       formHost.replaceChildren();formIdentity=identity;
@@ -404,7 +404,11 @@ function StatusView(ctx,props) {
       try{
         const fresh=await getDashboard(ref,controller.signal);
         if(!stillCurrent()||controller.signal.aborted||!fresh.ready||fresh.token!==expected.token)throw Error(t("State changed; refresh and retry.","Durum değişti; yenileyip tekrar dene."));
-        await withRequestSignal(controller.signal,()=>ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal}));
+        const result=await withRequestSignal(controller.signal,()=>{
+          if(!stillCurrent())throw Error(t("Session changed; command not sent.","Oturum değişti; komut gönderilmedi."));
+          return ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal});
+        });
+        if(result?.accepted===false||result?.error||result?.data?.accepted===false||result?.data?.error)throw Error(t("Host rejected the command.","Host komutu reddetti."));
         if(controller.signal.aborted)throw Error("Command response not confirmed");
         if(stillCurrent())notice.textContent=t("Command accepted. Check the updated status; execution may still be pending.","Komut kabul edildi. Durumu kontrol et; çalışma henüz bekliyor olabilir.");
       }finally{clearTimeout(timeout);if(actionController===controller)actionController=undefined;}

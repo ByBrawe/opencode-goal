@@ -14,6 +14,9 @@ function isWithin(base: string, candidate: string): boolean {
 
 type ReadResult = { state: "missing" } | { state: "invalid" } | { state: "valid"; value: unknown }
 
+// A dashboard is advisory. Avoid parsing unbounded persisted files.
+const MAX_PANEL_SHARD_BYTES = 16 * 1024 * 1024
+
 function safeReadJson(root: string, file: string): ReadResult {
   try {
     const base = path.resolve(root)
@@ -31,11 +34,13 @@ function safeReadJson(root: string, file: string): ReadResult {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" }
         return { state: "invalid" }
       }
-      if (stat.isSymbolicLink() || (current === target ? !stat.isFile() : !stat.isDirectory())) return { state: "invalid" }
+      if (stat.isSymbolicLink() || (current === target ? !stat.isFile() || stat.size > MAX_PANEL_SHARD_BYTES : !stat.isDirectory())) return { state: "invalid" }
       const real = realpathSync(current)
       if (!isWithin(baseReal, real)) return { state: "invalid" }
     }
-    return { state: "valid", value: JSON.parse(readFileSync(target, "utf8")) }
+    const raw = readFileSync(target)
+    if (raw.byteLength > MAX_PANEL_SHARD_BYTES) return { state: "invalid" }
+    return { state: "valid", value: JSON.parse(raw.toString("utf8")) }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" }
     return { state: "invalid" }
@@ -115,24 +120,36 @@ function validGoal(value: unknown, sessionID: string): value is {
 } {
   if (!value || typeof value !== "object") return false
   const goal = value as any
-  return goal.schemaVersion === 1 && goal.sessionID === sessionID && typeof goal.id === "string" && typeof goal.objective === "string" && typeof goal.status === "string"
+  return goal.schemaVersion === 1 && goal.sessionID === sessionID && typeof goal.id === "string" && Boolean(goal.id.trim()) && typeof goal.objective === "string"
+    && ["active","paused","waiting_user","blocked","budget_limited","usage_limited","handoff_pending","handed_off","completed"].includes(goal.status)
+    && (goal.revision === undefined || (Number.isSafeInteger(goal.revision) && goal.revision >= 0))
     && (goal.completionMode === undefined || goal.completionMode === "verified" || goal.completionMode === "continuous")
     && Array.isArray(goal.requirements) && goal.requirements.every((item: unknown) => item !== null && typeof item === "object" && !Array.isArray(item))
     && (goal.progressNotes === undefined || (Array.isArray(goal.progressNotes) && goal.progressNotes.every((item: unknown) => item !== null && typeof item === "object" && !Array.isArray(item))))
     && (goal.todoPlan?.items === undefined || (Array.isArray(goal.todoPlan.items) && goal.todoPlan.items.every((item: unknown) => item !== null && typeof item === "object" && !Array.isArray(item))))
 }
 
-function validSequence(value: unknown, sessionID: string): value is { sessionID: string; items: Array<{ id: string; objective: string; activating?: boolean }> } {
+function validSequence(value: unknown, sessionID: string): value is { sessionID: string; generation: number; items: Array<{ id: string; objective: string; activating?: boolean }> } {
   if (!value || typeof value !== "object") return false
   const sequence = value as any
-  return sequence.schemaVersion === 1 && sequence.sessionID === sessionID && Array.isArray(sequence.items)
-    && sequence.items.every((item: any) => item && typeof item.id === "string" && typeof item.objective === "string" && (item.activating === undefined || typeof item.activating === "boolean"))
+  return sequence.schemaVersion === 1 && sequence.sessionID === sessionID && Number.isSafeInteger(sequence.generation) && sequence.generation >= 0 && Array.isArray(sequence.items)
+    && sequence.items.every((item: any) => item && typeof item.id === "string" && Boolean(item.id.trim()) && typeof item.objective === "string" && (item.activating === undefined || typeof item.activating === "boolean"))
+    && new Set(sequence.items.map((item: any) => item.id)).size === sequence.items.length
+}
+
+function readPanelFiles(root: string, sessionID: string) {
+  const key = shard(sessionID)
+  return {
+    goalRead: safeReadJson(root, path.join(root, ".opencode", "goals", `${key}.json`)),
+    sequenceRead: safeReadJson(root, path.join(root, ".opencode", "goal-sequences", `${key}.json`)),
+  }
 }
 
 export function formatGoalSidebar(root: string, sessionID: string): string {
-  const key = shard(sessionID)
-  const goalRead = safeReadJson(root, path.join(root, ".opencode", "goals", `${key}.json`))
-  const sequenceRead = safeReadJson(root, path.join(root, ".opencode", "goal-sequences", `${key}.json`))
+  return formatGoalSidebarSnapshot(sessionID, readPanelFiles(root, sessionID))
+}
+
+function formatGoalSidebarSnapshot(sessionID: string, {goalRead, sequenceRead}: ReturnType<typeof readPanelFiles>): string {
   const goal = goalRead.state === "valid" && validGoal(goalRead.value, sessionID) ? goalRead.value : null
   const sequence = sequenceRead.state === "valid" && validSequence(sequenceRead.value, sessionID) ? sequenceRead.value : null
 
@@ -230,9 +247,17 @@ export function formatGoalSidebar(root: string, sessionID: string): string {
 
 /** Read-only structured Goal dashboard, using the same safe shard reader as TUI. */
 export function readGoalDashboard(root: string, sessionID: string) {
-  const key = shard(sessionID)
-  const goalRead = safeReadJson(root, path.join(root, ".opencode", "goals", key + ".json"))
-  const queueRead = safeReadJson(root, path.join(root, ".opencode", "goal-sequences", key + ".json"))
+  return readGoalDashboardSnapshot(sessionID, readPanelFiles(root, sessionID))
+}
+
+// Use the same pair of file snapshots for cards and fallback text. The two
+// independent shards are still not a cross-file transaction.
+export function readGoalPanel(root: string, sessionID: string) {
+  const files = readPanelFiles(root, sessionID)
+  return { ...readGoalDashboardSnapshot(sessionID, files), text: formatGoalSidebarSnapshot(sessionID, files) }
+}
+
+function readGoalDashboardSnapshot(sessionID: string, {goalRead, sequenceRead: queueRead}: ReturnType<typeof readPanelFiles>) {
   const goal = goalRead.state === "valid" && validGoal(goalRead.value, sessionID) ? goalRead.value : null
   const queue = queueRead.state === "valid" && validSequence(queueRead.value, sessionID) ? queueRead.value : null
   const ready = goalRead.state !== "invalid" && queueRead.state !== "invalid" && (goalRead.state !== "valid" || !!goal) && (queueRead.state !== "valid" || !!queue)
@@ -241,7 +266,10 @@ export function readGoalDashboard(root: string, sessionID: string) {
   const metrics: Array<{ label: string; value: string }> = []
   const items: Array<{ id: string; kind: string; title: string; status: string; detail: string; meta: string; current: number; total: number; actions: string[] }> = []
   const queued = queue?.items ?? []
-  const token = createHash("sha256").update(JSON.stringify([ready, goal?.id, goal?.revision, goal?.status, goal?.objective, goal?.completionMode, goal?.budget, queued.map(i => [i.id,i.activating,i.objective])])).digest("hex")
+  // Queue generation includes edits to criteria, budgets and ordering even
+  // when the objective and queued IDs did not change. Keep live usage out of
+  // the token so background telemetry alone does not invalidate a confirmation.
+  const token = createHash("sha256").update(JSON.stringify([ready, goal?.id, goal?.revision, goal?.status, goal?.objective, goal?.completionMode, goal?.budget, goal?.unitRotation?.handoff?.phase, queue?.generation, queued])).digest("hex")
   if (!ready) return {ready,token,metrics,items}
   if (goal) {
     const required = goal.requirements.filter(item => item && item.required !== false)
@@ -272,7 +300,7 @@ export function readGoalDashboard(root: string, sessionID: string) {
     if (hostProgress) activity("activity:host","Last host progress","recorded",hostProgress.summary,timestamp(hostProgress.time))
     if (latest && latest !== hostProgress) activity("activity:note","Last progress note","recorded",latest.summary,[timestamp(latest.time),latest.next && "Next: "+latest.next].filter(Boolean).join(" · "))
     const recovery = goal.infrastructureRecovery
-    if (recovery?.kind) activity("activity:recovery","Retry recovery","waiting",recovery.reason,[recovery.kind,"Attempt "+num(recovery.attempt),timestamp(recovery.nextRetryAt) && "Retry at "+timestamp(recovery.nextRetryAt)].filter(Boolean).join(" · "))
+    if (recovery?.kind) activity("activity:recovery","Retry recovery","waiting",recovery.reason,[recovery.kind,"Attempt "+num(recovery.attempt),Number(recovery.nextRetryAt) > 0 && timestamp(recovery.nextRetryAt) && "Retry at "+timestamp(recovery.nextRetryAt)].filter(Boolean).join(" · "))
     else if (goal.pendingContinuation) activity("activity:continuation","Continuation pending","pending","Persisted continuation marker; not proof of a running model.","")
     const todo = goal.todoPlan
     if (todo && typeof todo.total === "number") {

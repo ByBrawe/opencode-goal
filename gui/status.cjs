@@ -356,7 +356,7 @@ function StatusView(ctx,props) {
     for(const [flag,item,whole] of [["--max-turns",turns,true],["--max-tokens",tokens,true],["--max-minutes",minutes,false],["--max-cost",cost,false]]){
       const raw=item.input.value.trim();if(!raw)continue;
       const value=Number(raw);
-      if(!Number.isFinite(value)||value<0||value>Number(item.input.max)||(whole&&!Number.isSafeInteger(value)))throw Error(t("Invalid budget limit.","Geçersiz bütçe sınırı."));
+      if(!item.input.validity.valid||!Number.isFinite(value)||value<0||value>Number(item.input.max)||(whole&&!Number.isSafeInteger(value)))throw Error(t("Invalid budget limit.","Geçersiz bütçe sınırı."));
       args.push(flag,String(value));
     }return args;
   };
@@ -377,10 +377,10 @@ function StatusView(ctx,props) {
           args=["budget",...budget].join(" ");
         }else{
           const task=objective.input.value.trim().replace(/\s+/g," ");
-          if(!task||task.length>8000||task.startsWith("--"))throw Error(t("Enter a valid objective, not a command option.","Komut seçeneği yerine geçerli hedef gir."));
+          if(!task||task.length>8000)throw Error(t("Enter a valid objective.","Geçerli hedef gir."));
           const budget=limits();
           if(action!=="edit"&&!budget.includes("--max-turns"))budget.push("--max-turns","20");
-          args=[...(action==="create"?[]:[action]),...(mode.input.value?["--"+mode.input.value]:[]),...budget,...lineOptions("--accept",criteria),...lineOptions("--constraint",constraints),...lineOptions("--file",files),...lineOptions("--check",checks),quote(task)].join(" ");
+          args=[...(action==="create"?[]:[action]),...(mode.input.value?["--"+mode.input.value]:[]),...budget,...lineOptions("--accept",criteria),...lineOptions("--constraint",constraints),...lineOptions("--file",files),...lineOptions("--check",checks),"--",quote(task)].join(" ");
         }
         await execute(label,"goalx",args,action==="edit",snapshot);
       }catch(err){notice.textContent=String(err?.message??err);}

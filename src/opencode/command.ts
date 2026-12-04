@@ -84,7 +84,7 @@ function parseLimit(option: string, raw: string | undefined, integer = false): n
 
 function parseHistoryKeep(raw: string | undefined): number {
   const value = Number(raw)
-  if (raw === undefined || !Number.isInteger(value) || value < 1) {
+  if (raw === undefined || !/^\d+$/.test(raw.trim()) || !Number.isSafeInteger(value) || value < 1) {
     throw new Error("/goal history prune --keep expects a positive integer")
   }
   return value
@@ -92,7 +92,7 @@ function parseHistoryKeep(raw: string | undefined): number {
 
 function parsePositivePosition(raw: string | undefined): number {
   const value = Number(raw)
-  if (raw === undefined || !Number.isInteger(value) || value < 1) throw new Error("/goal queue move expects a positive position")
+  if (raw === undefined || !/^\d+$/.test(raw.trim()) || !Number.isSafeInteger(value) || value < 1) throw new Error("/goal queue move expects a positive position")
   return value
 }
 
@@ -203,6 +203,13 @@ export function parseGoalCommand(input: string): ParsedGoalCommand {
 
   for (let i = 0; i < list.length; i += 1) {
     const current = list[i]!
+    // An explicit end-of-options marker makes the remaining objective literal,
+    // including flag-shaped examples and words reserved for lifecycle commands.
+    if (current === "--") {
+      if (action === "budget") throw new Error("/goal budget does not accept an objective")
+      objective.push(...list.slice(i + 1))
+      break
+    }
     const next = list[i + 1]
     if ((current === "--accept" || current === "--acceptance" || current === "--success") && next) { acceptance.push(next); i += 1; continue }
     if (["--constraint", "--constraints", "--non-goal", "--non-goals"].includes(current) && next) { constraints.push(next); i += 1; continue }
@@ -229,7 +236,13 @@ export function parseGoalCommand(input: string): ParsedGoalCommand {
     if (current === "--contains" && next) { files.push(parseContainsContract(next)); i += 1; continue }
     if (current === "--max-turns") { maxTurns = parseLimit(current, next, true); i += 1; continue }
     if (current === "--max-tokens") { maxTokens = parseLimit(current, next, true); i += 1; continue }
-    if (current === "--max-minutes") { maxRuntimeMs = parseLimit(current, next) * 60_000; i += 1; continue }
+    if (current === "--max-minutes") {
+      const milliseconds = parseLimit(current, next) * 60_000
+      if (!Number.isFinite(milliseconds) || milliseconds > Number.MAX_SAFE_INTEGER) throw new Error("--max-minutes exceeds the supported runtime limit")
+      maxRuntimeMs = milliseconds
+      i += 1
+      continue
+    }
     if (current === "--max-cost") { maxCost = parseLimit(current, next); i += 1; continue }
     if (current.startsWith("--")) throw new Error(`unknown goal option: ${current}`)
     objective.push(current)

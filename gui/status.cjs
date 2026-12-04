@@ -205,7 +205,7 @@ function StatusView(ctx,props) {
   const auto=el("input");auto.type="checkbox";auto.checked=true;
   const autoLabel=el("label","sub");autoLabel.append(auto,document.createTextNode(t(" Auto refresh"," Otomatik yenile")));
   root.append(header,autoLabel,connection,metrics,cards,formHost,raw,notice,footer);
-  let disposed=false,initialized=false,pending,timer,selected,snapshot,actionBusy=false,actionController;
+  let disposed=false,initialized=false,pending,timer,selected,snapshot,actionBusy=false,actionController,formIdentity;
   function scope(){
     const session=props.session, location=session?.location, server=session?.server;
     if(!session?.id||session.pending||!session.key||!location?.directory||!server?.connected)return undefined;
@@ -216,8 +216,17 @@ function StatusView(ctx,props) {
   function stop(){pending?.abort();pending=undefined;actionController?.abort();if(timer!==undefined)clearInterval(timer);timer=undefined;}
   function rpcOptions(ref,signal){return {signal,location:{directory:ref.directory,...(ref.workspaceID?{workspaceID:ref.workspaceID}:{})}};}
   function valid(data,ref){return data?.sessionID===ref.id&&data.directory===ref.directory&&typeof data.text==="string";}
+  // Bound UI waiting even if an older host does not settle on abort.
+  async function withRequestSignal(signal,fn){
+    if(signal.aborted)throw Error("Request cancelled or timed out");
+    let rejectAbort;
+    const aborted=new Promise((_,reject)=>{rejectAbort=()=>reject(Error("Request cancelled or timed out"));});
+    signal.addEventListener("abort",rejectAbort,{once:true});
+    try{return await Promise.race([Promise.resolve().then(()=>{if(signal.aborted)throw Error("Request cancelled or timed out");return fn();}),aborted]);}
+    finally{signal.removeEventListener("abort",rejectAbort);}
+  }
   async function getDashboard(ref,signal){
-    const data=await ref.client.rpc(STATUS_RPC).dashboard({sessionID:ref.id},rpcOptions(ref,signal));
+    const data=await withRequestSignal(signal,()=>ref.client.rpc(STATUS_RPC).dashboard({sessionID:ref.id},rpcOptions(ref,signal)));
     if(!valid(data,ref)||data.schemaVersion!==2||!Array.isArray(data.metrics)||!Array.isArray(data.items)||typeof data.token!=="string")throw Error("Invalid dashboard snapshot");
     return data;
   }
@@ -227,7 +236,7 @@ function StatusView(ctx,props) {
     const mutable=!!goal&&!["handed_off","handoff_pending"].includes(goal.status);
     root.querySelectorAll("[data-control]").forEach(n=>{
       const intent=n.dataset.intent;
-      n.disabled=actionBusy||!snapshot?.ready||(intent==="create"&&!!goal&&goal.status!=="completed")||
+      n.disabled=actionBusy||!snapshot?.ready||(intent==="add"&&!!goal&&["handed_off","handoff_pending"].includes(goal.status))||(intent==="create"&&!!goal&&goal.status!=="completed")||
         ((intent==="edit"||intent==="budget")&&!mutable);
     });
   }
@@ -235,7 +244,8 @@ function StatusView(ctx,props) {
   const statusLabels={active:"Aktif",paused:"Duraklatıldı",waiting_user:"Kullanıcı bekleniyor",blocked:"Engellendi",budget_limited:"Bütçe sınırı",usage_limited:"Kullanım sınırı",handoff_pending:"Devir bekliyor",handed_off:"Devredildi",completed:"Tamamlandı",pending:"Bekliyor",proven:"Kanıtlandı",failed:"Başarısız",unknown:"Bilinmiyor",queued:"Kuyrukta",activating:"Etkinleştiriliyor",recorded:"Kayıtlı",waiting:"Bekliyor",stale:"Eski kayıt"};
   const actionLabels={pause:["Pause","Duraklat"],resume:["Resume","Devam et"],clear:["Clear goal","Hedefi sil"],next:["Next goal","Sıradaki hedef"],now:["Run now","Şimdi çalıştır"],stop:["Stop / remove","Durdur / kaldır"]};
   function control(label,name,args,danger,expected){
-    const b=button(label,()=>execute(label,name,args,danger,expected),danger?"danger":"");b.dataset.control="1";return b;
+    const owner=selected;
+    const b=button(label,()=>{if(selected===owner&&current(owner))return execute(label,name,args,danger,expected);},danger?"danger":"");b.dataset.control="1";return b;
   }
   function cardFor(item,data){
     const card=el("article","item"),pill=el("span","pill",tr()?statusLabels[item.status]??item.status:item.status);pill.dataset.state=item.status;
@@ -280,10 +290,11 @@ function StatusView(ctx,props) {
     if(queue.length){
       cards.append(el("h3","",t("Goal queue","Hedef kuyruğu")));
       const activating=queue.some(item=>item.status==="activating");
+      const mutableSession=!primary.some(item=>["handoff_pending","handed_off"].includes(item.status));
       for(const [index,item] of queue.entries()){
         const card=cardFor(item,data);
         card.prepend(el("p","sub",t("Position ","Sıra ")+(index+1)));
-        if(!activating&&item.status==="queued"&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(item.id)){
+        if(mutableSession&&!activating&&item.status==="queued"&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(item.id)){
           const row=el("div","actions");
           if(index>0)row.append(control(t("Move up","Yukarı taşı"),"goalx","queue move "+item.id+" "+index,false,data));
           if(index+1<queue.length)row.append(control(t("Move down","Aşağı taşı"),"goalx","queue move "+item.id+" "+(index+2),false,data));
@@ -295,12 +306,25 @@ function StatusView(ctx,props) {
       if(activating)cards.append(el("p","sub",t("Queue activation is in progress; changes are disabled.","Kuyruk etkinleştiriliyor; değişiklikler kapalı.")));
       const total=Number(data.metrics.find(m=>m.label==="Queued")?.value);
       if(Number.isSafeInteger(total)&&total>queue.length)cards.append(el("p","sub",t("Showing ","Gösterilen ")+queue.length+" / "+total));
-      if(!activating&&(!primary.length||primary[0].status==="completed"))cards.append(control(t(...actionLabels.next),"goalx","next",false,data));
+      if(mutableSession&&!activating){
+        if(!primary.length||primary[0].status==="completed")cards.append(control(t(...actionLabels.next),"goalx","next",false,data));
+        const count=Number.isSafeInteger(total)&&total>=queue.length?total:queue.length;
+        const clear=control(t("Clear queue ("+count+")","Kuyruğu temizle ("+count+")"),"goalx","queue clear",true,data);
+        cards.append(clear);
+      }
+    }
+    const live=primary[0];
+    const identity=JSON.stringify(live?[live.id,live.meta.split(" · ").slice(0,2)]:[]);
+    if(formIdentity!==identity){
+      const hadForm=Boolean(formHost.firstChild);
+      formHost.replaceChildren();formIdentity=identity;
+      if(hadForm)notice.textContent=t("Goal identity/revision changed. The editor was reset to avoid applying old input to a new Goal.","Hedef kimliği/revizyonu değişti. Eski girdiyi yeni hedefe uygulamamak için düzenleyici sıfırlandı.");
     }
     if(!formHost.firstChild)buildForm();
     lock();
   }
   function buildForm(){
+  const owner=selected;
   const form=el("form");form.addEventListener("submit",e=>e.preventDefault());
   form.append(el("h3","",t("Goal editor","Hedef düzenleyici")));
   const field=(label,tag,type,placeholder)=>{
@@ -343,7 +367,9 @@ function StatusView(ctx,props) {
   };
   const row=el("div","actions");
   function make(action,label){
+    const identity=formIdentity;
     const b=button(label,async()=>{
+      if(selected!==owner||!current(owner)||formIdentity!==identity||!form.isConnected)return;
       try{
         let args;
         if(action==="budget"){
@@ -378,7 +404,8 @@ function StatusView(ctx,props) {
       try{
         const fresh=await getDashboard(ref,controller.signal);
         if(!stillCurrent()||controller.signal.aborted||!fresh.ready||fresh.token!==expected.token)throw Error(t("State changed; refresh and retry.","Durum değişti; yenileyip tekrar dene."));
-        await ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal});
+        await withRequestSignal(controller.signal,()=>ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal}));
+        if(controller.signal.aborted)throw Error("Command response not confirmed");
         if(stillCurrent())notice.textContent=t("Command accepted. Check the updated status; execution may still be pending.","Komut kabul edildi. Durumu kontrol et; çalışma henüz bekliyor olabilir.");
       }finally{clearTimeout(timeout);if(actionController===controller)actionController=undefined;}
     }catch(error){if(stillCurrent())notice.textContent=t("Command not confirmed: ","Komut doğrulanamadı: ")+String(error?.message??error);}
@@ -394,7 +421,7 @@ function StatusView(ctx,props) {
       try{data=await getDashboard(ref,controller.signal);}
       catch(error){
         if(controller.signal.aborted)throw error;
-        const old=await ref.client.rpc(STATUS_RPC).read({sessionID:ref.id},rpcOptions(ref,controller.signal));
+        const old=await withRequestSignal(controller.signal,()=>ref.client.rpc(STATUS_RPC).read({sessionID:ref.id},rpcOptions(ref,controller.signal)));
         if(!valid(old,ref)||old.schemaVersion!==1)throw error;
         data={ready:false,text:old.text,metrics:[],items:[],token:""};
       }
@@ -407,7 +434,7 @@ function StatusView(ctx,props) {
   }
   createEffect(()=>{
     const next=scope();if(initialized&&same(next,selected))return;initialized=true;
-    stop();selected=next;snapshot=undefined;metrics.replaceChildren();cards.replaceChildren();formHost.replaceChildren();output.textContent="";notice.textContent="";
+    stop();selected=next;snapshot=undefined;formIdentity=undefined;metrics.replaceChildren();cards.replaceChildren();formHost.replaceChildren();output.textContent="";notice.textContent="";
     refresh.disabled=!next||actionBusy;connection.textContent=next?t("Loading…","Yükleniyor…"):t("Waiting for a connected session…","Bağlı oturum bekleniyor…");
     if(next){void readStatus();timer=setInterval(()=>{if(auto.checked&&!document.hidden)void readStatus();},10000);}
   });

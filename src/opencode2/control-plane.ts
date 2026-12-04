@@ -21,6 +21,8 @@ export type OpenCode2ControlPlaneResult = {
   goal: GoalState | null
   message: string
   kickoff: boolean
+  /** Explicitly failed admin operations must not be reported as accepted. */
+  ok?: boolean
 }
 
 export const OPENCODE2_READ_CONTROL_ACTIONS = new Set<ParsedGoalCommand["action"]>([
@@ -117,7 +119,7 @@ export async function applyOpenCode2ControlPlaneMutation(
 
   if (parsed.action === "budget") {
     const goal = await store.load(sessionID)
-    if (!goal) return { goal: null, message: "No active goal.", kickoff: false }
+    if (!goal) return { goal: null, message: "No active goal.", kickoff: false, ok: false }
     const patch = budgetPatch(parsed)
     if (!Object.keys(patch).length) {
       return { goal, message: formatDetailedGoalStatus(goal), kickoff: false }
@@ -154,6 +156,7 @@ export async function applyOpenCode2ControlPlaneMutation(
       goal: result.ok ? result.goal : await store.load(sessionID),
       message: formatRestoreResult(result, parsed.goalIDPrefix!),
       kickoff: false,
+      ok: result.ok,
     }
   }
 
@@ -186,6 +189,7 @@ export async function applyOpenCode2ControlPlaneMutation(
         ? `Removed queued Goal ${shortID(result.item.id)}: ${result.item.objective}\nPending Goals: ${result.sequence.items.length}`
         : queueFailure(parsed.goalIDPrefix!, result),
       kickoff: false,
+      ok: result.ok,
     }
   }
 
@@ -197,6 +201,7 @@ export async function applyOpenCode2ControlPlaneMutation(
         ? `Moved queued Goal ${shortID(result.item.id)} to position ${result.position}.\n${formatGoalSequence(await store.load(sessionID), result.sequence)}`
         : queueFailure(parsed.goalIDPrefix!, result),
       kickoff: false,
+      ok: result.ok,
     }
   }
 
@@ -208,6 +213,7 @@ export async function applyOpenCode2ControlPlaneMutation(
         ? `Cleared ${result.removed.length} queued Goal(s). The current live Goal was not changed.`
         : "Cannot clear the queue while its head Goal is being activated. Retry after activation settles.",
       kickoff: false,
+      ok: result.ok,
     }
   }
 
@@ -221,10 +227,11 @@ export async function applyOpenCode2ControlPlaneMutation(
       }
     }
     if (result.reason === "empty") {
-      return { goal: await store.load(sessionID), message: "Goal queue is empty. Nothing was activated.", kickoff: false }
+      return { goal: await store.load(sessionID), message: "Goal queue is empty. Nothing was activated.", kickoff: false, ok: false }
     }
     return {
       goal: result.current,
+      ok: false,
       message: `Cannot activate the next queued Goal while an unfinished Goal is current.\nCurrent: ${shortID(result.current.id)} [${result.current.status}] ${result.current.objective}`,
       kickoff: false,
     }

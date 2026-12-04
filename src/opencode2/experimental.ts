@@ -781,6 +781,7 @@ async function applyAuthorizedGoalMutation(
   assertDirectLifecycleSessionMutable(goal, parsed.action)
 
   const controlPlane = await applyOpenCode2ControlPlaneMutation(directory, sessionID, parsed)
+  if (controlPlane?.ok === false) throw new Error(controlPlane.message)
   if (controlPlane) return controlPlane
 
   if (parsed.action === "pause") {
@@ -1000,8 +1001,15 @@ export async function executeOpenCode2DirectGoalCommand(
     if (!applied) {
       throw new Error(`OpenCode Goals V2 direct admin command did not handle /goalx ${parsed.action}. No Goal state was changed.`)
     }
+    if (applied.ok === false) throw new Error(applied.message)
     await options.onAdminMutation?.(input.sessionID, parsed, applied)
-    if (typeof ctx.session.prompt === "function") {
+    // Queue/budget/history maintenance must not steer an ongoing Goal, and a
+    // just-activated Goal already has its own continuation. Do not enqueue
+    // a presentation prompt that can supersede its last-user-message owner.
+    // Idle, inactive sessions keep the historical chat acknowledgement.
+    if (typeof ctx.session.prompt === "function" && !applied.kickoff
+      && applied.goal?.status !== "active"
+      && !runtime.activeExecutionGenerationBySession.has(input.sessionID)) {
       try {
         await promptDirectReadOnly(
           ctx,
@@ -2463,10 +2471,11 @@ export const OpenCode2GoalsExperimental = {
           execute: async (input: OpenCode2DirectCommandInvocation) =>
             await executeOpenCode2DirectGoalCommand(ctx, input, runtime, {
               onAdminMutation: async (sessionID, parsed, applied) => {
-                if (!autonomousEnabled) return
+                // Non-activating admin commands do not replace the current
+                // execution owner or cancel a deferred background wake.
+                if (!autonomousEnabled || !applied?.kickoff || !applied.goal || applied.goal.status !== "active") return
                 clearOpenCode2GoalOwnership(autonomousRuntime, sessionID)
                 forgetBackgroundContinuation(sessionID)
-                if (!applied?.kickoff || !applied.goal || applied.goal.status !== "active") return
                 await scheduleAutonomousContinuation(
                   sessionID,
                   applied.goal,

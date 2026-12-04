@@ -248,7 +248,8 @@ async function resolveSessionDirectory(ctx: OpenCode2ExperimentalContext, sessio
   // location. OpenCode 2 plugins can observe sessions outside the location
   // where they were loaded, so fail closed unless session.get resolves it.
   const directory = firstString(location?.directory, sessionRecord?.directory, data?.directory)
-  if (!directory) {
+  const resolvedID = firstString(sessionRecord?.id, data?.id)
+  if (!directory || !path.isAbsolute(directory) || (resolvedID !== undefined && resolvedID !== sessionID)) {
     throw new Error("OpenCode Goals V2 adapter could not resolve the session location.directory; no Goal state was read or written.")
   }
   return path.resolve(directory)
@@ -1050,6 +1051,8 @@ export async function executeOpenCode2DirectGoalCommand(
     throw new Error("Goal changed during command preparation; reissue the command.")
   }
   assertDirectLifecycleSessionMutable(current, parsed.action)
+  if (actionNeedsCompanionCheck(parsed.action)) await requireCompanionIdle(ctx, directory, input.sessionID)
+  const admissionGeneration = currentExecutionGeneration(runtime, input.sessionID)
 
   if (typeof ctx.session.prompt !== "function") {
     throw new Error("OpenCode Goals V2 direct lifecycle requires session.prompt().")
@@ -1071,6 +1074,14 @@ export async function executeOpenCode2DirectGoalCommand(
     throw new Error("OpenCode Goals V2 direct lifecycle did not receive a host user-message ID; no Goal state was changed.")
   }
 
+  // Admission without resume may await transport while the Goal or session
+  // changes. Never grant a capability to an obsolete admitted command.
+  if (actionNeedsCompanionCheck(parsed.action)) await requireCompanionIdle(ctx, directory, input.sessionID)
+  const admittedGoal = await loadDirectGoal(ctx, input.sessionID, directory)
+  if (!matchesGoalIdentity(admittedGoal, expectedGoal) || currentExecutionGeneration(runtime, input.sessionID) !== admissionGeneration) {
+    throw new Error("Goal or execution changed after command admission; the admitted message was not resumed. Reissue the command.")
+  }
+  assertDirectLifecycleSessionMutable(admittedGoal, parsed.action)
   const capability: OpenCode2DirectCapability = {
     sessionID: input.sessionID,
     messageID,
@@ -1564,6 +1575,11 @@ export const OpenCode2GoalsExperimental = {
       // Claim before the first await: concurrent triggers must not both
       // pass the guard while resolving the same persisted Goal.
       autonomousDispatching.add(sessionID)
+      const generation = currentExecutionGeneration(runtime, sessionID)
+      const steeringEpoch = workTools.currentSteeringEpoch(sessionID)
+      const superseded = () => lifecycleAbort.signal.aborted
+        || currentExecutionGeneration(runtime, sessionID) !== generation
+        || workTools.currentSteeringEpoch(sessionID) !== steeringEpoch
       let messageID = ""
       let resumeOwnsSlot = false
       try {
@@ -1591,7 +1607,9 @@ export const OpenCode2GoalsExperimental = {
         }
         // The peer RPC is asynchronous; never dispatch a superseded revision.
         const refreshed = await store.load(sessionID)
-        if (lifecycleAbort.signal.aborted || !refreshed || refreshed.id !== goal.id || refreshed.revision !== goal.revision || refreshed.status !== "active") return
+        if (superseded() || !refreshed || refreshed.id !== goal.id || refreshed.revision !== goal.revision || refreshed.status !== "active"
+          || budgetLimitHits(refreshed.usage, refreshed.budget).length > 0
+          || Boolean(refreshed.infrastructureRecovery?.nextRetryAt && refreshed.infrastructureRecovery.nextRetryAt > Date.now())) return
 
         if (backgroundPending.has(sessionID)) {
           // This is already an authorized continuation, not a new grant of
@@ -1621,13 +1639,30 @@ export const OpenCode2GoalsExperimental = {
         if (!messageID) throw new Error("OpenCode 2 did not return a host user-message ID for Goal continuation admission")
         if (lifecycleAbort.signal.aborted) return
 
-        rememberOpenCode2GoalPrompt(autonomousRuntime, sessionID, messageID, goal, source)
+        // Do not give an admitted message execution ownership until its
+        // revision, budget, location and foreground boundary are rechecked.
         resumeOwnsSlot = true
         queueMicrotask(() => {
           // Enter through a promise so synchronous host errors follow
           // the same recovery/finally path as rejected native requests.
-          void Promise.resolve().then(() => {
-            if (lifecycleAbort.signal.aborted) return
+          void Promise.resolve().then(async () => {
+            if (superseded()) return
+            const companion = await companionReservation(ctx, directory, sessionID)
+            if (superseded()) return
+            const currentDirectory = await resolveSessionDirectory(ctx, sessionID)
+            if (currentDirectory !== directory || superseded()) return
+            const latest = await store.load(sessionID)
+            if (superseded() || !latest || latest.id !== goal.id || latest.revision !== goal.revision || latest.status !== "active") return
+            if (budgetLimitHits(latest.usage, latest.budget).length > 0
+              || Boolean(latest.infrastructureRecovery?.nextRetryAt && latest.infrastructureRecovery.nextRetryAt > Date.now())) return
+            if (companion || backgroundPending.has(sessionID)) {
+              await mutateGoal(store, sessionID, live => {
+                if (superseded() || live.id !== goal.id || live.revision !== goal.revision || live.status !== "active") return null
+                return pauseGoal(live, (companion ?? "Background work appeared after continuation admission.") + " The admitted message was not resumed; review the session before /goalx resume.")
+              })
+              return
+            }
+            rememberOpenCode2GoalPrompt(autonomousRuntime, sessionID, messageID, latest, source)
             return ctx.session.prompt!({ ...promptInput, id: messageID, resume: true })
           }).then((resumed) => {
             const resumedMessageID = firstString(record(resumed)?.id, nestedRecord(resumed, "data")?.id)
@@ -1636,12 +1671,12 @@ export const OpenCode2GoalsExperimental = {
             }
           }).catch(async (error) => {
             forgetOpenCode2GoalPrompt(autonomousRuntime, sessionID, messageID)
-            await pauseAutonomousDispatchFailure(sessionID, goal.id, goal.revision, error)
+            if (!superseded()) await pauseAutonomousDispatchFailure(sessionID, goal.id, goal.revision, error)
           }).finally(() => autonomousDispatching.delete(sessionID))
         })
       } catch (error) {
         if (messageID) forgetOpenCode2GoalPrompt(autonomousRuntime, sessionID, messageID)
-        await pauseAutonomousDispatchFailure(sessionID, expectedGoal.id, expectedGoal.revision, error)
+        if (!superseded()) await pauseAutonomousDispatchFailure(sessionID, expectedGoal.id, expectedGoal.revision, error)
       } finally {
         // A deferred native resume owns the slot until its own finally.
         if (!resumeOwnsSlot) autonomousDispatching.delete(sessionID)

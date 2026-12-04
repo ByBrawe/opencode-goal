@@ -78,6 +78,7 @@ export const OPENCODE2_MODEL_RESUME_TOOL = "opencode_goal_resume"
 export const OPENCODE2_DIRECT_LIFECYCLE_ENV = "OPENCODE_GOAL_V2_DIRECT_LIFECYCLE"
 export const OPENCODE2_AUTONOMOUS_ENV = "OPENCODE_GOAL_V2_AUTONOMOUS"
 const OPENCODE2_INFRA_RETRY_POLL_MS = 5_000
+const OPENCODE2_BACKGROUND_IDLE_LIMIT_MS = 15 * 60_000
 const V2_READ_ONLY_NOTICE =
   "OpenCode Goals V2 model-visible lifecycle control remains read-only. Mutation is authorized only through the host-native direct command boundary. No Goal state was changed."
 
@@ -1181,6 +1182,8 @@ export const OpenCode2GoalsExperimental = {
     const autonomousDispatching = new Set<string>()
     // SDK 2.4.4: idle is not a proof that session-owned background work ended.
     const backgroundPending = new Set<string>()
+    const backgroundChildren = new Map<string, Set<string>>()
+    const backgroundWaitTimers = new Map<string, ReturnType<typeof setTimeout>>()
     const deferredBackground = new Map<string, {
       goalID: string; revision: number; generation: number; prompt: string; source: OpenCode2GoalContinuationSource
     }>()
@@ -1241,6 +1244,9 @@ export const OpenCode2GoalsExperimental = {
         hostLimitRuntime.compactionAttemptBySession.clear()
         autonomousDispatching.clear()
         backgroundPending.clear()
+        backgroundChildren.clear()
+        for (const timer of backgroundWaitTimers.values()) clearTimeout(timer)
+        backgroundWaitTimers.clear()
         deferredBackground.clear()
         handoffDispatching.clear()
         await lifecycleTask?.catch(() => undefined)
@@ -1255,6 +1261,54 @@ export const OpenCode2GoalsExperimental = {
       const store = new GoalStore(directory, { onTransition: createGoalTransitionNotifier(directory) })
       const goal = await store.load(sessionID)
       return { directory, store, goal }
+    }
+
+    function forgetBackgroundContinuation(sessionID: string): void {
+      const timer = backgroundWaitTimers.get(sessionID)
+      if (timer) clearTimeout(timer)
+      backgroundWaitTimers.delete(sessionID)
+      deferredBackground.delete(sessionID)
+    }
+
+    function watchBackgroundContinuation(sessionID: string): void {
+      const old = backgroundWaitTimers.get(sessionID)
+      if (old) clearTimeout(old)
+      backgroundWaitTimers.delete(sessionID)
+      const expected = deferredBackground.get(sessionID)
+      if (!expected || lifecycleAbort.signal.aborted) return
+      const timer = setTimeout(() => {
+        if (backgroundWaitTimers.get(sessionID) !== timer) return
+        backgroundWaitTimers.delete(sessionID)
+        void (async () => {
+          if (lifecycleAbort.signal.aborted || deferredBackground.get(sessionID) !== expected) return
+          // Do not pause a parent which has already resumed executing.
+          if (runtime.activeExecutionGenerationBySession.has(sessionID) || autonomousDispatching.has(sessionID)) {
+            watchBackgroundContinuation(sessionID)
+            return
+          }
+          try {
+            const { store } = await coordinatorGoal(sessionID)
+            if (lifecycleAbort.signal.aborted || deferredBackground.get(sessionID) !== expected) return
+            const result = await mutateGoal(store, sessionID, (latest) => {
+              if (lifecycleAbort.signal.aborted || deferredBackground.get(sessionID) !== expected
+                || runtime.activeExecutionGenerationBySession.has(sessionID) || autonomousDispatching.has(sessionID)
+                || latest.id !== expected.goalID || latest.revision !== expected.revision || latest.status !== "active") return null
+              return pauseGoal(latest, "No host-observed wake or child activity for 15 minutes while waiting on background work. Background work was not interrupted; inspect it and use /goalx resume.")
+            })
+            if (deferredBackground.get(sessionID) !== expected) return
+            if (result?.goal.status === "active" && runtime.activeExecutionGenerationBySession.has(sessionID)) {
+              watchBackgroundContinuation(sessionID)
+              return
+            }
+            forgetBackgroundContinuation(sessionID)
+          } catch {
+            // A transient store or host lookup error cannot authorize mutation.
+            if (deferredBackground.get(sessionID) === expected) watchBackgroundContinuation(sessionID)
+          }
+        })()
+      }, OPENCODE2_BACKGROUND_IDLE_LIMIT_MS)
+      ;(timer as any).unref?.()
+      backgroundWaitTimers.set(sessionID, timer)
     }
 
     const handleModelResumeContext = async (event: any): Promise<boolean> => {
@@ -1495,9 +1549,10 @@ export const OpenCode2GoalsExperimental = {
             goalID: goal.id, revision: goal.revision,
             generation: currentExecutionGeneration(runtime, sessionID), prompt, source,
           })
+          watchBackgroundContinuation(sessionID)
           return
         }
-        deferredBackground.delete(sessionID)
+        forgetBackgroundContinuation(sessionID)
 
         const promptInput = {
           sessionID,
@@ -2016,6 +2071,15 @@ export const OpenCode2GoalsExperimental = {
             const data = nestedRecord(event, "data")
             let completedTelemetry: ReturnType<typeof finishOpenCode2TelemetryExecution>
             if (sessionID) observeOpenCode2CompactionReason(hostLimitRuntime, sessionID, event)
+            // A subagent's steps use the child's session ID. Refresh only the
+            // deferred parent that the authoritative idle snapshot identified.
+            if (sessionID && (type === "session.step.started" || type === "session.step.ended"
+              || type === "session.execution.started" || type === "session.execution.succeeded")) {
+              if (deferredBackground.has(sessionID)) watchBackgroundContinuation(sessionID)
+              for (const [parentID, children] of backgroundChildren) {
+                if (children.has(sessionID) && deferredBackground.has(parentID)) watchBackgroundContinuation(parentID)
+              }
+            }
 
             if (sessionID && boundary.kind === "execution-started" && boundary.generation !== undefined) {
               beginOpenCode2TelemetryExecution(
@@ -2065,7 +2129,8 @@ export const OpenCode2GoalsExperimental = {
               pendingModelResume.delete(sessionID)
               pendingPlainResume.delete(sessionID)
               backgroundPending.delete(sessionID)
-              deferredBackground.delete(sessionID)
+              backgroundChildren.delete(sessionID)
+              forgetBackgroundContinuation(sessionID)
               autonomousDispatching.delete(sessionID)
               continue
             }
@@ -2150,10 +2215,22 @@ export const OpenCode2GoalsExperimental = {
             }
 
             if (!succeeded) {
-              deferredBackground.delete(sessionID)
+              const deferred = deferredBackground.get(sessionID)
+              forgetBackgroundContinuation(sessionID)
               pendingPlainResume.delete(sessionID)
               const kickoff = consumeOpenCode2GoalKickoff(autonomousRuntime, sessionID, generation)
               const owner = consumeOpenCode2GoalExecution(autonomousRuntime, sessionID, generation)
+              if (deferred && !kickoff && !owner && generation > deferred.generation) {
+                try {
+                  const { store } = await coordinatorGoal(sessionID)
+                  await mutateGoal(store, sessionID, (latest) => {
+                    if (lifecycleAbort.signal.aborted || latest.status !== "active"
+                      || latest.id !== deferred.goalID || latest.revision !== deferred.revision) return null
+                    return pauseGoal(latest, "The background-work wake failed or was interrupted. Inspect the session, then use /goalx resume.")
+                  })
+                } catch { /* fail closed; never replay uncertain work */ }
+                continue
+              }
               if (type !== "session.execution.failed") continue
 
               const expected = kickoff ?? owner
@@ -2215,7 +2292,7 @@ export const OpenCode2GoalsExperimental = {
               const deferred = deferredBackground.get(sessionID)
               if (deferred && !backgroundPending.has(sessionID) && generation > deferred.generation
                 && !autonomousRuntime.executionOwnerBySession.has(sessionID) && !pendingPlainResume.has(sessionID)) {
-                deferredBackground.delete(sessionID)
+                forgetBackgroundContinuation(sessionID)
                 if (goal.id === deferred.goalID && goal.revision === deferred.revision && goal.status === "active") {
                   runtime.settledGoalExecutionGenerationBySession.set(sessionID, generation)
                   await scheduleAutonomousContinuation(sessionID, goal, deferred.prompt, deferred.source)
@@ -2364,7 +2441,7 @@ export const OpenCode2GoalsExperimental = {
               onAdminMutation: async (sessionID, parsed, applied) => {
                 if (!autonomousEnabled) return
                 clearOpenCode2GoalOwnership(autonomousRuntime, sessionID)
-                deferredBackground.delete(sessionID)
+                forgetBackgroundContinuation(sessionID)
                 if (!applied?.kickoff || !applied.goal || applied.goal.status !== "active") return
                 await scheduleAutonomousContinuation(
                   sessionID,
@@ -2521,8 +2598,16 @@ export const OpenCode2GoalsExperimental = {
         if (!sessionID || !Array.isArray(item?.background)) return
         // Descendant-owned jobs do not reliably wake their ancestor. Only
         // wait for jobs that the host says are owned by this exact session.
-        if (item.background.some((job: unknown) => record(job)?.sessionID === sessionID)) backgroundPending.add(sessionID)
-        else backgroundPending.delete(sessionID)
+        const owned = item.background.map(record).filter((job) => job?.sessionID === sessionID)
+        if (owned.length) {
+          backgroundPending.add(sessionID)
+          backgroundChildren.set(sessionID, new Set(owned.flatMap((job) =>
+            job?.kind === "subagent" && typeof job.childSessionID === "string" ? [job.childSessionID] : [])))
+        } else {
+          backgroundPending.delete(sessionID)
+          backgroundChildren.delete(sessionID)
+        }
+        if (deferredBackground.has(sessionID)) watchBackgroundContinuation(sessionID)
         // No prompt or filesystem operation inside the idle hook.
       })
     } catch {
@@ -2548,7 +2633,7 @@ export const OpenCode2GoalsExperimental = {
         ) return
 
         // Foreground steering supersedes an earlier deferred autonomous wake.
-        deferredBackground.delete(sessionID)
+        forgetBackgroundContinuation(sessionID)
 
         // V2 prompt admission runs before durable inbox admission and before
         // model context construction. Mark steering here so in-flight Goal

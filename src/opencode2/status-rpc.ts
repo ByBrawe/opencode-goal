@@ -13,6 +13,34 @@ export type GoalStatusHost = {
 const unavailable = () => new Error('Goal status is unavailable for this session location.')
 const record = (value: unknown): Record<string, any> | undefined => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, any> : undefined
 
+// Do not leave a status RPC pending because a host lookup ignores the
+// caller's cancellation. No state is read until the exact session resolves.
+async function resolveStatusSession(ctx: GoalStatusHost, sessionID: string, signal?: AbortSignal, lifetime?: AbortSignal): Promise<unknown> {
+  if (signal?.aborted || lifetime?.aborted) throw unavailable()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let rejectWait: (reason: Error) => void = () => {}
+  const stop = () => rejectWait(unavailable())
+  const cancelled = new Promise<never>((_, reject) => {
+    rejectWait = reject
+    timer = setTimeout(stop, 5000)
+  })
+  signal?.addEventListener('abort', stop, {once:true})
+  lifetime?.addEventListener('abort', stop, {once:true})
+  try {
+    return await Promise.race([
+      cancelled,
+      Promise.resolve().then(() => {
+        if (signal?.aborted || lifetime?.aborted) throw unavailable()
+        return ctx.session.get({sessionID})
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    signal?.removeEventListener('abort', stop)
+    lifetime?.removeEventListener('abort', stop)
+  }
+}
+
 export async function registerGoalStatusRpc(ctx: GoalStatusHost, lifecycleHealth?: () => GoalLifecycleHealth): Promise<() => Promise<void>> {
   // Historical prototype hosts remain usable for lifecycle tests;
   // their missing RPC is not emulated by client-local filesystem reads.
@@ -20,13 +48,14 @@ export async function registerGoalStatusRpc(ctx: GoalStatusHost, lifecycleHealth
   const directory = ctx.location?.directory
   if (!directory || !path.isAbsolute(directory) || typeof ctx.session?.get !== 'function') throw unavailable()
   let closed = false
+  const lifetime = new AbortController()
   let disposal: Promise<void> | undefined
   const resolve = async (input: unknown, context: { signal?: AbortSignal }) => {
       const request = record(input)
       const sessionID = request?.sessionID
       if (!request || Object.keys(request).some((key) => key !== 'sessionID') || typeof sessionID !== 'string' || !sessionID || sessionID.length > 256) throw unavailable()
       if (closed || context?.signal?.aborted) throw unavailable()
-      const session = record(await ctx.session.get({ sessionID }))
+      const session = record(await resolveStatusSession(ctx, sessionID, context?.signal, lifetime.signal))
       if (closed || context?.signal?.aborted || session?.id !== sessionID) throw unavailable()
       const location = record(session?.location)
       const actual = location?.directory
@@ -70,6 +99,7 @@ export async function registerGoalStatusRpc(ctx: GoalStatusHost, lifecycleHealth
   return () => {
     if (disposal) return disposal
     closed = true
+    lifetime.abort()
     disposal = Promise.resolve().then(async () => { await registration.dispose() })
     return disposal
   }

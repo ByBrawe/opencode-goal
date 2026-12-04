@@ -1309,9 +1309,28 @@ export const OpenCode2GoalsExperimental = {
       semanticVerifier,
     })
     const lifecycleAbort = new AbortController()
+    // The host event envelope has an ID. Replayed events must not create
+    // another execution generation or count a completed step twice.
+    // Bound retained IDs; never deduplicate by payload text or timestamps.
+    const seenLifecycleEvents = new Set<string>()
+    const MAX_SEEN_LIFECYCLE_EVENTS = 8192
+    function seenLifecycleEvent(event: unknown): boolean {
+      const envelope = record(event)
+      const id = firstString(envelope?.id)
+      if (!id) return false
+      const key = JSON.stringify([firstString(envelope?.type), sessionIDFromEvent(event), id])
+      if (seenLifecycleEvents.has(key)) return true
+      seenLifecycleEvents.add(key)
+      if (seenLifecycleEvents.size > MAX_SEEN_LIFECYCLE_EVENTS) {
+        const oldest = seenLifecycleEvents.values().next().value
+        if (oldest !== undefined) seenLifecycleEvents.delete(oldest)
+      }
+      return false
+    }
     function revokeEventAuthority() {
       if (runtime.authorityLost) return
       runtime.authorityLost = true
+      seenLifecycleEvents.clear()
       semanticVerifier.revoke()
       runtime.capabilities.clear()
       runtime.armedBySession.clear()
@@ -2267,6 +2286,7 @@ export const OpenCode2GoalsExperimental = {
           const events = ctx.event!.subscribe({ signal: lifecycleAbort.signal })
           for await (const event of events) {
             if (lifecycleAbort.signal.aborted) break
+            if (seenLifecycleEvent(event)) continue
             const type = firstString(record(event)?.type)
             if (type === "location.shutdown") {
               const location = nestedRecord(event, "location")

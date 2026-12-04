@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { lstatSync, readFileSync, realpathSync } from "node:fs"
 import path from "node:path"
 import { translateCoreText } from "../i18n.js"
+import { describeGoalHealth } from "../runtime/health.js"
 
 function shard(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 32)
@@ -226,6 +227,8 @@ function formatGoalSidebarSnapshot(sessionID: string, {goalRead, sequenceRead}: 
       activity = "active; no live phase persisted"
     }
     lines.push(`current ${activity}`)
+    const health = describeGoalHealth(goal, now)
+    lines.push(`${health.status === "review" ? "! Review" : "Health"}: ${health.detail}`)
     if (goal.status !== "active" && goal.stopReason) lines.push(`stop ${truncate(goal.stopReason, 56)}`)
     if ((goal.stalledTurns ?? 0) > 0) lines.push(`stall guard ${goal.stalledTurns} no-progress turn(s)`)
   }
@@ -297,8 +300,12 @@ function readGoalDashboardSnapshot(sessionID: string, {goalRead, sequenceRead: q
     // These are persisted observations, not live execution state or new proof.
     const activity = (id: string,title: string,status: string,detail: unknown,meta: unknown) =>
       items.push({id,kind:"activity",title,status,detail:clean(detail),meta:clean(meta),current:0,total:0,actions:[]})
+    const health = describeGoalHealth(goal, now)
+    // Keep the 80-card RPC limit: a health warning takes priority over the
+    // secondary progress-note card, not the queue or acceptance requirements.
+    if (health.status !== "recorded") activity("activity:health","Goal health",health.status,health.detail,"Read-only · not live execution")
     if (hostProgress) activity("activity:host","Last host progress","recorded",hostProgress.summary,timestamp(hostProgress.time))
-    if (latest && latest !== hostProgress) activity("activity:note","Last progress note","recorded",latest.summary,[timestamp(latest.time),latest.next && "Next: "+latest.next].filter(Boolean).join(" · "))
+    if (health.status === "recorded" && latest && latest !== hostProgress) activity("activity:note","Last progress note","recorded",latest.summary,[timestamp(latest.time),latest.next && "Next: "+latest.next].filter(Boolean).join(" · "))
     const recovery = goal.infrastructureRecovery
     if (recovery?.kind) activity("activity:recovery","Retry recovery","waiting",recovery.reason,[recovery.kind,"Attempt "+num(recovery.attempt),Number(recovery.nextRetryAt) > 0 && timestamp(recovery.nextRetryAt) && "Retry at "+timestamp(recovery.nextRetryAt)].filter(Boolean).join(" · "))
     else if (goal.pendingContinuation) activity("activity:continuation","Continuation pending","pending","Persisted continuation marker; not proof of a running model.","")

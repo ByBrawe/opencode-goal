@@ -4,6 +4,7 @@ import { diagnoseGoalStorage, type GoalStorageDiagnosticReport } from "../persis
 import { GoalStore, mutateGoal, type GoalArchiveRecord, type GoalHistoryPruneResult, type GoalRestoreResult } from "../persistence/store.js"
 import { applyGoalBudget, budgetLimitHits, formatGoalBudget } from "../runtime/accounting.js"
 import { formatModelContext } from "../runtime/model-context.js"
+import { describeGoalHealth } from "../runtime/health.js"
 import { parseGoalCommand } from "./command.js"
 import { createGoalTransitionNotifier } from "./notify.js"
 import { continuationPrompt } from "./prompt.js"
@@ -37,8 +38,9 @@ export function formatDetailedGoalStatus(goal: GoalState | null): string {
   if (!goal) return "No active goal."
   const req = goal.requirements.map((item, i) => `${i + 1}. [${item.status}] ${item.text}`).join("\n")
   const stop = goal.stopReason ? `\nStop reason: ${goal.stopReason}` : ""
+  const health = describeGoalHealth(goal)
   const unit = goal.unitRotation ? `\n${formatGoalUnitRotation(goal)}` : ""
-  return `Goal: ${goal.objective}\nStatus: ${goal.status}\nMode: ${goal.completionMode ?? "verified"}\nRevision: ${goal.revision}\nBudget: ${formatGoalBudget(goal)}\nModel context: ${formatModelContext(goal)}${unit}${stop}\nRequirements:\n${req}`
+  return `Goal: ${goal.objective}\nStatus: ${goal.status}\nMode: ${goal.completionMode ?? "verified"}\nRevision: ${goal.revision}\nBudget: ${formatGoalBudget(goal)}\nModel context: ${formatModelContext(goal)}${unit}${stop}\nHealth: ${health.detail}\nRequirements:\n${req}`
 }
 
 function acceptanceRequirements(goal: GoalState): GoalRequirement[] {

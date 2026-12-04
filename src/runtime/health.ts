@@ -1,0 +1,59 @@
+/**
+ * Read-only health hints derived from durable observations.
+ * A quiet Goal is not proof of a stuck model or permission to resume.
+ */
+type HealthInput = {
+  status: string
+  createdAt?: number
+  updatedAt?: number
+  stopReason?: string
+  progressNotes?: Array<{time?: number; summary?: string}>
+  pendingContinuation?: boolean
+  infrastructureRecovery?: {kind?: string; reason?: string; nextRetryAt?: number}
+  unitRotation?: {handoff?: {phase?: string}}
+}
+
+export const GOAL_QUIET_REVIEW_MS = 30 * 60_000
+const RETRY_OVERDUE_MS = 5 * 60_000
+
+function timestamp(value: unknown, now: number): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= now ? value : undefined
+}
+
+function elapsed(ms: number): string {
+  const minutes = Math.floor(Math.max(0, ms) / 60_000)
+  return minutes < 1 ? "less than 1m" : minutes < 60 ? minutes + "m" : Math.floor(minutes / 60) + "h " + (minutes % 60) + "m"
+}
+
+export function describeGoalHealth(goal: HealthInput, now = Date.now()): {status: "recorded" | "waiting" | "review"; detail: string} {
+  if (goal.status === "waiting_user") return {status:"waiting",detail:"Waiting for user input; no automatic wake is implied."}
+  if (goal.status === "handoff_pending") return {status:"review",detail:"Unresolved session handoff. Inspect the successor session before resuming."}
+  if (goal.status !== "active") return {status:"recorded",detail:"Persisted state: " + goal.status + ". Check the recorded stop reason before resuming."}
+  const recovery = goal.infrastructureRecovery
+  if (recovery?.kind) {
+    const retry = recovery.nextRetryAt
+    if (typeof retry === "number" && Number.isFinite(retry) && retry > now && retry <= 8.64e15) {
+      return {status:"waiting",detail:"Recorded retry window: " + new Date(retry).toISOString() + ". Not proof that a live timer exists."}
+    }
+    if (typeof retry === "number" && Number.isFinite(retry) && retry > 0 && now - retry < RETRY_OVERDUE_MS) {
+      return {status:"waiting",detail:"Recorded retry is due. Check the session if recovery does not proceed."}
+    }
+    return {status:"review",detail:"Recovery has no confirmed future retry window. Inspect the native session and provider before resuming."}
+  }
+  const phase = goal.unitRotation?.handoff?.phase
+  if (phase && phase !== "dispatched") return {status:"review",detail:"Session handoff is unresolved (" + phase + "). Inspect the source and successor."}
+  const hostNotes = (goal.progressNotes ?? []).filter(note => typeof note.summary === "string" && note.summary.startsWith("[host:"))
+  const lastHost = hostNotes.reduce<number | undefined>((last,note) => {
+    const value = timestamp(note.time,now)
+    return value === undefined ? last : Math.max(last ?? 0,value)
+  },undefined)
+  const baseline = lastHost ?? timestamp(goal.createdAt,now)
+  const lastUpdate = timestamp(goal.updatedAt,now)
+  const age = baseline === undefined ? undefined : now - baseline
+  const quiet = lastUpdate === undefined ? "" : " Last state update " + elapsed(now-lastUpdate) + " ago."
+  if (age !== undefined && age >= GOAL_QUIET_REVIEW_MS) {
+    return {status:"review",detail:(lastHost === undefined ? "No recorded host progress since creation (" + elapsed(age) + ")." : "Last recorded host progress " + elapsed(age) + " ago.") + quiet + " Inspect the native session; this is not proof of a stalled execution."}
+  }
+  if (goal.pendingContinuation) return {status:"waiting",detail:"Continuation marker is pending; not proof of a running model." + quiet}
+  return {status:"recorded",detail:(lastHost === undefined ? "No recent host progress timestamp is available." : "Last recorded host progress " + elapsed(now-lastHost) + " ago.") + quiet + " Live execution is not verified."}
+}

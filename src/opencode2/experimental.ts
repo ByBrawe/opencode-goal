@@ -1288,14 +1288,14 @@ export const OpenCode2GoalsExperimental = {
           }
           try {
             const { store } = await coordinatorGoal(sessionID)
-            if (lifecycleAbort.signal.aborted || deferredBackground.get(sessionID) !== expected) return
+            if (lifecycleAbort.signal.aborted || deferredBackground.get(sessionID) !== expected || backgroundWaitTimers.has(sessionID)) return
             const result = await mutateGoal(store, sessionID, (latest) => {
-              if (lifecycleAbort.signal.aborted || deferredBackground.get(sessionID) !== expected
+              if (lifecycleAbort.signal.aborted || deferredBackground.get(sessionID) !== expected || backgroundWaitTimers.has(sessionID)
                 || runtime.activeExecutionGenerationBySession.has(sessionID) || autonomousDispatching.has(sessionID)
                 || latest.id !== expected.goalID || latest.revision !== expected.revision || latest.status !== "active") return null
               return pauseGoal(latest, "No host-observed wake or child activity for 15 minutes while waiting on background work. Background work was not interrupted; inspect it and use /goalx resume.")
             })
-            if (deferredBackground.get(sessionID) !== expected) return
+            if (deferredBackground.get(sessionID) !== expected || backgroundWaitTimers.has(sessionID)) return
             if (result?.goal.status === "active" && runtime.activeExecutionGenerationBySession.has(sessionID)) {
               watchBackgroundContinuation(sessionID)
               return
@@ -1303,7 +1303,7 @@ export const OpenCode2GoalsExperimental = {
             forgetBackgroundContinuation(sessionID)
           } catch {
             // A transient store or host lookup error cannot authorize mutation.
-            if (deferredBackground.get(sessionID) === expected) watchBackgroundContinuation(sessionID)
+            if (deferredBackground.get(sessionID) === expected && !backgroundWaitTimers.has(sessionID)) watchBackgroundContinuation(sessionID)
           }
         })()
       }, OPENCODE2_BACKGROUND_IDLE_LIMIT_MS)

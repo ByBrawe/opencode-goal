@@ -205,7 +205,7 @@ function StatusView(ctx,props) {
   const auto=el("input");auto.type="checkbox";auto.checked=true;
   const autoLabel=el("label","sub");autoLabel.append(auto,document.createTextNode(t(" Auto refresh"," Otomatik yenile")));
   root.append(header,autoLabel,connection,metrics,cards,formHost,raw,notice,footer);
-  let disposed=false,pending,timer,selected,snapshot,actionBusy=false,actionController;
+  let disposed=false,initialized=false,pending,timer,selected,snapshot,actionBusy=false,actionController;
   function scope(){
     const session=props.session, location=session?.location, server=session?.server;
     if(!session?.id||session.pending||!session.key||!location?.directory||!server?.connected)return undefined;
@@ -398,12 +398,14 @@ function StatusView(ctx,props) {
     finally{clearTimeout(timeout);if(pending===controller)pending=undefined;}
   }
   createEffect(()=>{
-    const next=scope();if(same(next,selected))return;
+    const next=scope();if(initialized&&same(next,selected))return;initialized=true;
     stop();selected=next;snapshot=undefined;metrics.replaceChildren();cards.replaceChildren();formHost.replaceChildren();output.textContent="";notice.textContent="";
     refresh.disabled=!next||actionBusy;connection.textContent=next?t("Loading…","Yükleniyor…"):t("Waiting for a connected session…","Bağlı oturum bekleniyor…");
-    if(next){void readStatus();timer=setInterval(()=>{if(auto.checked)void readStatus();},10000);}
+    if(next){void readStatus();timer=setInterval(()=>{if(auto.checked&&!document.hidden)void readStatus();},10000);}
   });
-  onCleanup(()=>{disposed=true;stop();});
+  const onVisibility=()=>{if(!document.hidden&&auto.checked)void readStatus();};
+  document.addEventListener("visibilitychange",onVisibility);
+  onCleanup(()=>{disposed=true;stop();document.removeEventListener("visibilitychange",onVisibility);});
   return root;
 }
 const definition = Plugin.define({ setup(ctx) {

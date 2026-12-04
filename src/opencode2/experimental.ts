@@ -15,6 +15,7 @@ import { parseGoalCommand } from "../opencode/command.js"
 import { createGoalTransitionNotifier, notifyGoal } from "../opencode/notify.js"
 import { DEFAULT_SEMANTIC_VERIFIER_TIMEOUT_MS } from "../opencode/verifier-defaults.js"
 import { markHostProgress } from "../runtime/progress.js"
+import { describeGoalHealth } from "../runtime/health.js"
 import { continuationPrompt } from "../opencode/prompt.js"
 import { createOpenCode2CompactionBoundaryRuntime, observeOpenCode2CompactionBoundary, prepareOpenCode2PostCompactionContinuation, type OpenCode2CompactionBoundaryResult, type OpenCode2CompactionBoundaryRuntime } from "./compaction-boundary.js"
 import { prepareOpenCode2Continuation } from "./continuation-boundary.js"
@@ -88,7 +89,7 @@ type UnknownRecord = Record<string, unknown>
 export interface OpenCode2ExperimentalContext {
   app?: { version?: string }
   rpc?: unknown
-  location?: { directory?: string }
+  location?: { directory?: string; workspaceID?: string }
   options?: Readonly<UnknownRecord>
   event?: {
     subscribe(input?: { signal?: AbortSignal }): AsyncIterable<unknown>
@@ -108,7 +109,7 @@ export interface OpenCode2ExperimentalContext {
       title?: string
       agent?: string
       model?: { providerID: string; id: string; variant?: string }
-      location?: { directory: string }
+      location?: { directory: string; workspaceID?: string }
       metadata?: Readonly<UnknownRecord>
     }): unknown | Promise<unknown>
     wait?(input: { sessionID: string }): unknown | Promise<unknown>
@@ -264,6 +265,13 @@ async function resolveSessionDirectory(ctx: OpenCode2ExperimentalContext, sessio
   if (!directory || !path.isAbsolute(directory) || resolvedID !== sessionID) {
     throw new Error("OpenCode Goals V2 adapter could not resolve the session location.directory; no Goal state was read or written.")
   }
+  const instanceDirectory = ctx.location?.directory
+  if (instanceDirectory !== undefined && (!path.isAbsolute(instanceDirectory) || path.relative(path.resolve(instanceDirectory), path.resolve(directory)) !== "")) {
+    throw new Error("OpenCode Goals V2 session belongs to another plugin location; use its own project/worktree.")
+  }
+  if (ctx.location && (location?.workspaceID ?? "") !== (ctx.location.workspaceID ?? "")) {
+    throw new Error("OpenCode Goals V2 session belongs to another workspace; no Goal state was read or written.")
+  }
   return path.resolve(directory)
 }
 
@@ -273,7 +281,7 @@ function formatStatus(goal: GoalState | null): string {
   const unit = goal.unitRotation
     ? `\nUnit: ${goal.unitRotation.currentUnit === undefined ? "not observed yet" : JSON.stringify(goal.unitRotation.currentUnit)}\nSession chain: root=${goal.unitRotation.rootSessionID}, index=${goal.unitRotation.chainIndex}${goal.unitRotation.previousSessionID ? `, previous=${goal.unitRotation.previousSessionID}` : ""}${goal.unitRotation.nextSessionID ? `, next=${goal.unitRotation.nextSessionID}` : ""}`
     : ""
-  return `Goal: ${goal.objective}\nStatus: ${goal.status}\nRevision: ${goal.revision}\nRuntime: ${formatGoalRuntimeFingerprint(goal.runtimeFingerprint)}\nUsage: ${goal.usage.turns} turns, ${goal.usage.tokens} tokens, cost ${goal.usage.cost.toFixed(4)}${unit}\nRequirements:\n${req}`
+  return `Goal: ${goal.objective}\nStatus: ${goal.status}\nRevision: ${goal.revision}\nRuntime: ${formatGoalRuntimeFingerprint(goal.runtimeFingerprint)}\nUsage: ${goal.usage.turns} turns, ${goal.usage.tokens} tokens, cost ${goal.usage.cost.toFixed(4)}${unit}${goal.stopReason ? "\nStop reason: " + goal.stopReason : ""}\nHealth: ${describeGoalHealth(goal).detail}\nRequirements:\n${req}`
 }
 
 function formatContract(goal: GoalState | null): string {
@@ -2091,7 +2099,7 @@ export const OpenCode2GoalsExperimental = {
               const model = freshSource.execution?.model
               created = await createSession({
                 title: `Goal unit ${freshSource.unitRotation!.chainIndex + 1}: ${freshSource.objective.slice(0, 80)}`,
-                location: { directory },
+                location: { directory, ...(ctx.location?.workspaceID ? { workspaceID: ctx.location.workspaceID } : {}) },
                 ...(freshSource.execution?.agent ? { agent: freshSource.execution.agent } : {}),
                 ...(model ? { model: { providerID: model.providerID, id: model.modelID } } : {}),
                 metadata: {

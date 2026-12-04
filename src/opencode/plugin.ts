@@ -111,6 +111,18 @@ export default async function OpenCodeGoalPlugin(input: any, options: OpenCodeGo
   async function load(sessionID: string) { return await store.load(sessionID) }
   async function save(goal: GoalState) { await store.save(goal); return goal }
 
+  // Execution binding and model-window telemetry are advisory. A bounded
+  // fresh-snapshot retry can still exhaust under sustained contention; this
+  // must not reject a user message solely because telemetry could not save.
+  // Never use this helper for lifecycle, verification or completion writes.
+  async function observeChatTelemetry(operation: () => Promise<unknown>): Promise<void> {
+    try { await operation() }
+    catch (error) {
+      if (error instanceof GoalStoreConcurrencyError && (error.kind === "stale_write" || error.kind === "lock_timeout")) return
+      throw error
+    }
+  }
+
   function resetCadenceTurn(sessionID: string) {
     cadenceMutationReservations.delete(sessionID)
   }
@@ -360,7 +372,7 @@ export default async function OpenCodeGoalPlugin(input: any, options: OpenCodeGo
         const owner = owned.owner
         if (owner && Object.keys(context).length) {
           await serialize(event.sessionID, async () => {
-            await mutateGoal(store, event.sessionID, (latest) => {
+            await observeChatTelemetry(() => mutateGoal(store, event.sessionID, (latest) => {
               if (latest.status === "completed" || !sameGoalTurn(owner, goalTurnOwner(latest))) return null
               return {
                 ...latest,
@@ -370,7 +382,7 @@ export default async function OpenCodeGoalPlugin(input: any, options: OpenCodeGo
                 },
                 updatedAt: Date.now(),
               }
-            })
+            }))
           })
         }
         return
@@ -386,7 +398,7 @@ export default async function OpenCodeGoalPlugin(input: any, options: OpenCodeGo
         steeringInFlight = Boolean(ownership.activeOwner(event.sessionID) || dispatching.has(event.sessionID))
         if (steeringInFlight && userMessageID) queuedSteeringMessages.set(event.sessionID, userMessageID)
         if (Object.keys(context).length) {
-          await mutateGoal(store, event.sessionID, (latest) => {
+          await observeChatTelemetry(() => mutateGoal(store, event.sessionID, (latest) => {
             if (latest.status !== "active" || latest.id !== goal.id || latest.revision !== goal.revision) return null
             return {
               ...latest,
@@ -396,7 +408,7 @@ export default async function OpenCodeGoalPlugin(input: any, options: OpenCodeGo
               },
               updatedAt: Date.now(),
             }
-          })
+          }))
         }
       })
       if (steeringInFlight) await abortGoalTurn(event.sessionID, true)
@@ -404,13 +416,13 @@ export default async function OpenCodeGoalPlugin(input: any, options: OpenCodeGo
 
     "chat.params": async (event: any) => {
       await serialize(event.sessionID, async () => {
-        await mutateGoal(store, event.sessionID, (goal) => {
+        await observeChatTelemetry(() => mutateGoal(store, event.sessionID, (goal) => {
           if (goal.status === "completed") return null
           const next = observeModelContextLimits(goal, {
             model: event.model,
             autoCompaction: hostAutoCompaction,
             ...(hostCompactionReserved !== undefined ? { compactionReserved: hostCompactionReserved } : {}),
-          })
+          }))
           return next === goal ? null : next
         })
       })

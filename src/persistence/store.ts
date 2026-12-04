@@ -50,12 +50,13 @@ export type GoalRestoreResult =
   | { ok: false; reason: "completed"; source: GoalArchiveRecord }
 
 /** Expected live identity for an authorized mutation, independent of telemetry generations. */
-export type ExpectedGoalIdentity = (Pick<GoalState, "id" | "revision"> & { status?: GoalState["status"] }) | null
+export type ExpectedGoalIdentity = (Pick<GoalState, "id" | "revision"> & { status?: GoalState["status"]; storageGeneration?: number }) | null
 
 export function matchesGoalIdentity(current: GoalState | null, expected: ExpectedGoalIdentity): boolean {
   return expected === null ? current === null :
     current !== null && current.id === expected.id && current.revision === expected.revision &&
-    (expected.status === undefined || current.status === expected.status)
+    (expected.status === undefined || current.status === expected.status) &&
+    (expected.storageGeneration === undefined || storageGeneration(current) === expected.storageGeneration)
 }
 
 export interface GoalStoreOptions {

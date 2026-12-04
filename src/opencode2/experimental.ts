@@ -1746,18 +1746,20 @@ export const OpenCode2GoalsExperimental = {
         const store = new GoalStore(directory, { onTransition: createGoalTransitionNotifier(directory) })
         const current = await store.load(target.sessionID)
         if (lifecycleAbort.signal.aborted) return
-        if (current?.id === target.id && current.status === "handoff_pending") {
-          await store.clear(target.sessionID)
+        if (current?.id === target.id && current.revision === target.revision
+          && current.status === "handoff_pending"
+          && unitHandoffMessageID(current) === unitHandoffMessageID(target)
+          && current.storageGeneration === target.storageGeneration) {
+          await store.clear(target.sessionID, {
+            expectedGoal: { id: current.id, revision: current.revision, status: "handoff_pending", storageGeneration: current.storageGeneration ?? 0 },
+          })
         }
       } catch {
-        // Best-effort rollback only. Source ownership stays authoritative until
-        // its terminal handoff is durably persisted.
+        // A concurrent update or unreadable shard is not permission to erase it.
       }
-      if (lifecycleAbort.signal.aborted) return
-      const remove = ctx.session.remove ?? ctx.session.delete
-      if (typeof remove === "function") {
-        await Promise.resolve().then(() => remove.call(ctx.session, { sessionID: target.sessionID })).catch(() => undefined)
-      }
+      // Do not delete the native session. User messages, tools and another
+      // plugin may have attached work after it was created, even if our own
+      // prepared Goal was rolled back. Preserve the chat for explicit review.
     }
 
     const admitUnitHandoffPrompt = async (
@@ -1766,6 +1768,19 @@ export const OpenCode2GoalsExperimental = {
     ): Promise<GoalState> => {
       if (lifecycleAbort.signal.aborted) throw new Error("Native Goal handoff is disposed")
       await requireCompanionIdle(ctx, directory, target.sessionID)
+      const actualDirectory = await resolveSessionDirectory(ctx, target.sessionID)
+      if (lifecycleAbort.signal.aborted || path.relative(directory, actualDirectory) !== "") {
+        throw new Error("Native Goal handoff target location changed before admission")
+      }
+      const store = new GoalStore(directory, { onTransition: createGoalTransitionNotifier(directory) })
+      const freshTarget = await store.load(target.sessionID)
+      if (lifecycleAbort.signal.aborted || !freshTarget || freshTarget.id !== target.id
+        || freshTarget.revision !== target.revision || freshTarget.status !== "handoff_pending"
+        || freshTarget.storageGeneration !== target.storageGeneration
+        || unitHandoffMessageID(freshTarget) !== unitHandoffMessageID(target)) {
+        throw new Error("Native Goal handoff target changed before admission")
+      }
+      target = freshTarget
       const handoff = target.unitRotation?.handoff
       const messageID = unitHandoffMessageID(target)
       if (!handoff || !messageID || typeof ctx.session.prompt !== "function") {
@@ -1792,12 +1807,14 @@ export const OpenCode2GoalsExperimental = {
       // prepared record and inbox ID for a fresh instance; do not roll it back.
       if (lifecycleAbort.signal.aborted) throw new Error("Native Goal handoff is disposed")
       const admittedID = firstString(record(admitted)?.id, nestedRecord(admitted, "data")?.id)
-      if (admittedID && admittedID !== messageID) {
-        throw new Error("OpenCode 2 unit handoff admission returned a different host message ID")
+      if (admittedID !== messageID) {
+        throw new Error("OpenCode 2 unit handoff admission did not confirm the exact host message ID")
       }
 
       const admittedTarget = markUnitHandoffAdmitted(target)
-      await new GoalStore(directory, { onTransition: createGoalTransitionNotifier(directory) }).save(admittedTarget)
+      await store.save(admittedTarget, {
+        expectedGoal: { id: target.id, revision: target.revision, status: "handoff_pending", storageGeneration: target.storageGeneration ?? 0 },
+      })
       return admittedTarget
     }
 
@@ -1813,7 +1830,28 @@ export const OpenCode2GoalsExperimental = {
       if (target.status !== "active" || handoff.phase !== "dispatch_pending") return false
 
       handoffDispatching.add(target.sessionID)
+      const generation = currentExecutionGeneration(runtime, target.sessionID)
+      const steeringEpoch = workTools.currentSteeringEpoch(target.sessionID)
+      const superseded = () => lifecycleAbort.signal.aborted
+        || runtime.activeExecutionGenerationBySession.has(target.sessionID)
+        || backgroundPending.has(target.sessionID)
+        || currentExecutionGeneration(runtime, target.sessionID) !== generation
+        || workTools.currentSteeringEpoch(target.sessionID) !== steeringEpoch
       try {
+        if (superseded()) return false
+        await requireCompanionIdle(ctx, directory, target.sessionID)
+        const actualDirectory = await resolveSessionDirectory(ctx, target.sessionID)
+        if (superseded() || path.relative(directory, actualDirectory) !== "") return false
+        const store = new GoalStore(directory, { onTransition: createGoalTransitionNotifier(directory) })
+        const predecessor = await store.load(handoff.fromSessionID)
+        const latest = await store.load(target.sessionID)
+        if (superseded() || !predecessor || predecessor.id !== target.id || predecessor.revision !== target.revision
+          || predecessor.status !== "handed_off" || predecessor.unitRotation?.nextSessionID !== target.sessionID
+          || unitHandoffMessageID(predecessor) !== messageID
+          || !latest || latest.id !== target.id || latest.revision !== target.revision || latest.status !== "active"
+          || latest.unitRotation?.handoff?.phase !== "dispatch_pending" || unitHandoffMessageID(latest) !== messageID
+          || budgetLimitHits(latest.usage, latest.budget).length > 0 || isReadOnlyAgent(latest.execution?.agent)) return false
+        target = latest
         rememberOpenCode2GoalPrompt(
           autonomousRuntime,
           target.sessionID,
@@ -1840,9 +1878,14 @@ export const OpenCode2GoalsExperimental = {
         if (resumedID && resumedID !== messageID) {
           throw new Error("OpenCode 2 unit handoff resume returned a different host message ID")
         }
-        const dispatched = markUnitHandoffDispatched(target)
-        await new GoalStore(directory, { onTransition: createGoalTransitionNotifier(directory) }).save(dispatched)
-        return true
+        // Host resume may race telemetry writes. Persist only the handoff
+        // phase on the latest matching revision instead of overwriting usage.
+        const result = await mutateGoal(store, target.sessionID, current => {
+          if (lifecycleAbort.signal.aborted || current.id !== target.id || current.revision !== target.revision
+            || unitHandoffMessageID(current) !== messageID || current.unitRotation?.handoff?.phase !== "dispatch_pending") return null
+          return markUnitHandoffDispatched(current)
+        })
+        return Boolean(result?.wrote || result?.goal.unitRotation?.handoff?.phase === "dispatched")
       } catch {
         forgetOpenCode2GoalPrompt(autonomousRuntime, target.sessionID, messageID)
         return false
@@ -1854,9 +1897,10 @@ export const OpenCode2GoalsExperimental = {
     const scheduleUnitHandoffRecovery = (directory: string, sessionID: string): void => {
       if (lifecycleAbort.signal.aborted || handoffRetryTimers.has(sessionID)) return
       const timer = setTimeout(() => {
+        if (handoffRetryTimers.get(sessionID) !== timer) return
         handoffRetryTimers.delete(sessionID)
         void recoverUnitHandoffs(directory)
-      }, OPENCODE2_INFRA_RETRY_POLL_MS)
+      }, Math.max(30_000, OPENCODE2_INFRA_RETRY_POLL_MS))
       ;(timer as any).unref?.()
       handoffRetryTimers.set(sessionID, timer)
     }
@@ -1895,10 +1939,10 @@ export const OpenCode2GoalsExperimental = {
           target = await admitUnitHandoffPrompt(directory, target)
         } catch {
           if (lifecycleAbort.signal.aborted) return true
-          // Admission happens before source ownership is retired. Roll back the
-          // prepared target completely so failure means no rotation.
-          await discardPreparedUnitHandoff(directory, target)
-          return false
+          // A failed response does not prove that resume:false was rejected.
+          // Keep the durable target/ID and do not start a second source turn.
+          scheduleUnitHandoffRecovery(directory, target.sessionID)
+          return true
         }
       }
 
@@ -2015,10 +2059,8 @@ export const OpenCode2GoalsExperimental = {
               await new GoalStore(directory, { onTransition: createGoalTransitionNotifier(directory) }).save(target)
             } catch {
               if (lifecycleAbort.signal.aborted) return true
-              const remove = ctx.session.remove ?? ctx.session.delete
-              if (typeof remove === "function") {
-                await Promise.resolve().then(() => remove.call(ctx.session, { sessionID: targetSessionID })).catch(() => undefined)
-              }
+              // Persistence failure cannot authorize deleting a native chat.
+              // A user or another plugin may already have attached messages.
               return false
             }
           }
@@ -2081,7 +2123,7 @@ export const OpenCode2GoalsExperimental = {
       if (lifecycleAbort.signal.aborted) return
       try {
         const { store, goal } = await coordinatorGoal(sessionID)
-        if (!goal || goal.status !== "active" || !goal.infrastructureRecovery) return
+        if (lifecycleAbort.signal.aborted || !goal || goal.status !== "active" || !goal.infrastructureRecovery) return
 
         const now = Date.now()
         if (goal.infrastructureRecovery.nextRetryAt > now) {
@@ -2095,6 +2137,7 @@ export const OpenCode2GoalsExperimental = {
           || autonomousDispatching.has(sessionID)
         ) {
           const timer = setTimeout(() => {
+            if (hostLimitRetryTimers.get(sessionID) !== timer) return
             void wakeHostLimitRetry(sessionID)
           }, OPENCODE2_INFRA_RETRY_POLL_MS)
           ;(timer as any).unref?.()
@@ -2103,9 +2146,9 @@ export const OpenCode2GoalsExperimental = {
         }
 
         const result = await mutateGoal(store, sessionID, (latest) => {
-          if (latest.status !== "active" || !latest.infrastructureRecovery) return null
+          if (lifecycleAbort.signal.aborted || latest.status !== "active" || !latest.infrastructureRecovery) return null
           if (latest.id !== goal.id || latest.revision !== goal.revision) return null
-          if (latest.infrastructureRecovery.nextRetryAt > now) return null
+          if (latest.infrastructureRecovery.nextRetryAt <= 0 || latest.infrastructureRecovery.nextRetryAt > now) return null
           return markInfrastructureRecoveryDispatched(latest, now)
         })
         if (!result?.wrote) {
@@ -2131,8 +2174,9 @@ export const OpenCode2GoalsExperimental = {
       if (goal.status !== "active" || !retryAt || retryAt <= 0) return
 
       const timer = setTimeout(() => {
+        if (hostLimitRetryTimers.get(goal.sessionID) !== timer) return
         void wakeHostLimitRetry(goal.sessionID)
-      }, Math.max(0, retryAt - Date.now()))
+      }, Math.min(2_147_483_647, Math.max(0, retryAt - Date.now())))
       ;(timer as any).unref?.()
       hostLimitRetryTimers.set(goal.sessionID, timer)
     }

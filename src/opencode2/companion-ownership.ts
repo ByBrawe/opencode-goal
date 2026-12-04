@@ -29,11 +29,21 @@ function rpcUnavailable(error: unknown): boolean {
 async function readPeer(ctx: PeerHost, definition: object, method: string, sessionID: string): Promise<unknown> {
   const rpc = ctx.rpc as (definition: object) => PeerClient
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 3000)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error("Companion ownership query timed out"))
+      controller.abort()
+    }, 3000)
+  })
   try {
-    return await rpc.call(ctx, definition)[method]!({sessionID}, {signal:controller.signal})
+    // Some older host implementations may not settle on abort. Still bound
+    // the caller's wait; an unknown owner must block lifecycle mutation.
+    const query = Promise.resolve().then(() =>
+      rpc.call(ctx, definition)[method]!({sessionID}, {signal:controller.signal}))
+    return await Promise.race([query, deadline])
   } finally {
-    clearTimeout(timer)
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 
@@ -42,7 +52,7 @@ async function readPeer(ctx: PeerHost, definition: object, method: string, sessi
  * admitted work is not an idle session. Ordinary inactive jobs do not block.
  */
 async function legacyLoopAdmission(directory: string, sessionID: string): Promise<string | undefined> {
-  if (!/^[A-Za-z0-9_.-]{1,80}$/.test(sessionID) || sessionID === "." || sessionID === "..") return "Loop session identity could not be checked."
+  if (!/^[A-Za-z0-9_.-]{1,80}$/.test(sessionID) || sessionID.startsWith("-") || sessionID.endsWith("-") || sessionID === "." || sessionID === "..") return "Loop session identity could not be checked."
   let file = path.resolve(directory)
   try {
     const parts = [".opencode","opencode-loop",sessionID+".json"]

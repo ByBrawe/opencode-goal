@@ -210,8 +210,8 @@ function StatusView(ctx,props) {
     if(!session?.id||session.pending||!session.key||!location?.directory||!server?.connected)return undefined;
     return {key:session.key,id:session.id,client:server.client,directory:location.directory,workspaceID:location.workspaceID};
   }
-  const same=(a,b)=>!!a&&!!b&&a.key===b.key&&a.id===b.id&&a.client===b.client&&a.directory===b.directory&&a.workspaceID===b.workspaceID;
-  const current=ref=>!disposed&&same(ref,selected)&&same(ref,scope());
+  const same=(a,b)=>a===b||!!a&&!!b&&a.key===b.key&&a.id===b.id&&a.client===b.client&&a.directory===b.directory&&a.workspaceID===b.workspaceID;
+  const current=ref=>!disposed&&!!ref&&same(ref,selected)&&same(ref,scope());
   function stop(){pending?.abort();pending=undefined;actionController?.abort();if(timer!==undefined)clearInterval(timer);timer=undefined;}
   function rpcOptions(ref,signal){return {signal,location:{directory:ref.directory,...(ref.workspaceID?{workspaceID:ref.workspaceID}:{})}};}
   function valid(data,ref){return data?.sessionID===ref.id&&data.directory===ref.directory&&typeof data.text==="string";}
@@ -221,6 +221,7 @@ function StatusView(ctx,props) {
     return data;
   }
   function lock(){
+    refresh.disabled=disposed||!selected||actionBusy;
     const goal=snapshot?.items?.find(item=>item.kind==="goal");
     const mutable=!!goal&&!["handed_off","handoff_pending"].includes(goal.status);
     root.querySelectorAll("[data-control]").forEach(n=>{
@@ -290,7 +291,7 @@ function StatusView(ctx,props) {
   const number=(label,max,initial="",step="1")=>{
     const item=field(label,"input","number");item.input.min="0";item.input.max=String(max);item.input.step=step;item.input.value=initial;return item;
   };
-  const turns=number(t("Maximum turns","Azami tur"),10000,"20"),tokens=number(t("Maximum tokens","Azami token"),1000000000),
+  const turns=number(t("Maximum turns","Azami tur"),10000),tokens=number(t("Maximum tokens","Azami token"),1000000000),
     minutes=number(t("Maximum minutes","Azami dakika"),100000,"","0.1"),cost=number(t("Maximum cost (USD)","Azami maliyet (USD)"),100000,"","0.01");
   const criteria=field(t("Acceptance criteria (one per line)","Kabul ölçütleri (satır başına bir tane)"),"textarea"),constraints=field(t("Constraints (one per line)","Kısıtlar (satır başına bir tane)"),"textarea"),
     files=field(t("Required project files (one per line)","Gerekli proje dosyaları (satır başına bir tane)"),"textarea"),
@@ -298,7 +299,7 @@ function StatusView(ctx,props) {
   for(const item of [criteria,constraints,files,checks])item.input.maxLength=4000;
   form.append(objective.wrapper,mode.wrapper,turns.wrapper);
   const advanced=el("details");advanced.append(el("summary","",t("Contract and budget options","Sözleşme ve bütçe seçenekleri")),criteria.wrapper,constraints.wrapper,files.wrapper,checks.wrapper,tokens.wrapper,minutes.wrapper,cost.wrapper,
-    el("p","sub",t("Blank limits leave the existing/default value. Zero explicitly clears a limit. Verification commands can execute in the project; none are added automatically.","Boş sınırlar mevcut/varsayılan değeri korur. Sıfır sınırı kaldırır. Doğrulama komutları projede çalışabilir; otomatik komut eklenmez.")));
+    el("p","sub",t("Blank limits preserve existing limits when editing; new goals default to 20 turns. Zero explicitly clears a limit. Verification commands can execute in the project; none are added automatically.","Boş sınırlar düzenlemede mevcut sınırları korur; yeni hedefler 20 turla başlar. Sıfır sınırı kaldırır. Doğrulama komutları projede çalışabilir; otomatik komut eklenmez.")));
   form.append(advanced);
   const quote=value=>'"'+value.replace(/\\/g,"\\\\").replace(/"/g,'\\"')+'"';
   const limits=()=>{
@@ -326,7 +327,9 @@ function StatusView(ctx,props) {
         }else{
           const task=objective.input.value.trim().replace(/\s+/g," ");
           if(!task||task.length>8000||task.startsWith("--"))throw Error(t("Enter a valid objective, not a command option.","Komut seçeneği yerine geçerli hedef gir."));
-          args=[...(action==="create"?[]:[action]),"--"+mode.input.value,...limits(),...lineOptions("--accept",criteria),...lineOptions("--constraint",constraints),...lineOptions("--file",files),...lineOptions("--check",checks),quote(task)].join(" ");
+          const budget=limits();
+          if(action!=="edit"&&!budget.includes("--max-turns"))budget.push("--max-turns","20");
+          args=[...(action==="create"?[]:[action]),"--"+mode.input.value,...budget,...lineOptions("--accept",criteria),...lineOptions("--constraint",constraints),...lineOptions("--file",files),...lineOptions("--check",checks),quote(task)].join(" ");
         }
         await execute(label,"goalx",args,action==="edit",snapshot);
       }catch(err){notice.textContent=String(err?.message??err);}
@@ -336,21 +339,25 @@ function StatusView(ctx,props) {
   form.append(row);formHost.append(form);
 }
   async function execute(label,name,args,danger,expected){
-    const ref=scope();if(actionBusy||!current(ref)||!expected?.ready||!snapshot?.ready)return;
+    const ref=scope(), owner=selected;
+    const stillCurrent=()=>selected===owner&&current(ref);
+    if(actionBusy||!stillCurrent()||!expected?.ready||!snapshot?.ready||snapshot.token!==expected.token)return;
+    // Cancel a read started before confirmation; it must not replace the confirmed snapshot.
+    pending?.abort();pending=undefined;
     actionBusy=true;lock();
     try{
       const ok=await ctx.dialogs.confirm({title:label,description:"/"+name+" "+args+"\n\n"+t("This acts on the selected session. Commands may start model work or run explicitly configured verification commands; GoalX pause/edit/clear can interrupt current work.","İşlem seçili oturumu etkiler. Model veya açıkça girilen doğrulama komutları çalışabilir. GoalX duraklatma/düzenleme/silme mevcut çalışmayı kesebilir."),confirm:label,danger});
-      if(!ok||!current(ref))return;
+      if(!ok||!stillCurrent())return;
       const controller=new AbortController();actionController=controller;
       const timeout=setTimeout(()=>controller.abort(),20000);
       try{
         const fresh=await getDashboard(ref,controller.signal);
-        if(!current(ref)||controller.signal.aborted||!fresh.ready||fresh.token!==expected.token)throw Error(t("State changed; refresh and retry.","Durum değişti; yenileyip tekrar dene."));
+        if(!stillCurrent()||controller.signal.aborted||!fresh.ready||fresh.token!==expected.token)throw Error(t("State changed; refresh and retry.","Durum değişti; yenileyip tekrar dene."));
         await ref.client.session.command({sessionID:ref.id,name,text:args,delivery:"steer"},{signal:controller.signal});
-        if(current(ref))notice.textContent=t("Command accepted. Check the updated status; execution may still be pending.","Komut kabul edildi. Durumu kontrol et; çalışma henüz bekliyor olabilir.");
+        if(stillCurrent())notice.textContent=t("Command accepted. Check the updated status; execution may still be pending.","Komut kabul edildi. Durumu kontrol et; çalışma henüz bekliyor olabilir.");
       }finally{clearTimeout(timeout);if(actionController===controller)actionController=undefined;}
-    }catch(error){if(current(ref))notice.textContent=t("Command not confirmed: ","Komut doğrulanamadı: ")+String(error?.message??error);}
-    finally{actionBusy=false;lock();void readStatus();}
+    }catch(error){if(stillCurrent())notice.textContent=t("Command not confirmed: ","Komut doğrulanamadı: ")+String(error?.message??error);}
+    finally{actionBusy=false;if(!disposed){lock();void readStatus();}}
   }
   async function readStatus(){
     if(disposed||pending||actionBusy)return;
@@ -373,7 +380,7 @@ function StatusView(ctx,props) {
   createEffect(()=>{
     const next=scope();if(same(next,selected))return;
     stop();selected=next;snapshot=undefined;metrics.replaceChildren();cards.replaceChildren();formHost.replaceChildren();output.textContent="";notice.textContent="";
-    refresh.disabled=!next;connection.textContent=next?t("Loading…","Yükleniyor…"):t("Waiting for a connected session…","Bağlı oturum bekleniyor…");
+    refresh.disabled=!next||actionBusy;connection.textContent=next?t("Loading…","Yükleniyor…"):t("Waiting for a connected session…","Bağlı oturum bekleniyor…");
     if(next){void readStatus();timer=setInterval(()=>{if(auto.checked)void readStatus();},10000);}
   });
   onCleanup(()=>{disposed=true;stop();});

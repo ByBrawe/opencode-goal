@@ -2,7 +2,7 @@ import path from "node:path"
 import { actionNeedsCompanionCheck, companionReservation, requireCompanionIdle } from "./companion-ownership.js"
 import { createGoal, editGoal, pauseGoal, resumeGoal } from "../domain/goal.js"
 import type { GoalState } from "../domain/types.js"
-import { GoalStore, mutateGoal } from "../persistence/store.js"
+import { GoalStore, mutateGoal, matchesGoalIdentity, type ExpectedGoalIdentity } from "../persistence/store.js"
 import { applyGoalBudget, budgetLimitHits } from "../runtime/accounting.js"
 import { formatGoalRuntimeFingerprint } from "../runtime/fingerprint.js"
 import {
@@ -423,6 +423,7 @@ export interface OpenCode2DirectCapability {
   directory: string
   command: string
   canonicalCommand: string
+  expectedGoal: ExpectedGoalIdentity
   action: ReturnType<typeof parseGoalCommand>["action"]
   createdAt: number
   expiresAt: number
@@ -769,6 +770,7 @@ async function applyAuthorizedGoalMutation(
   sessionID: string,
   directory: string,
   parsed: ReturnType<typeof parseGoalCommand>,
+  expectedGoal: ExpectedGoalIdentity,
 ): Promise<{ goal: GoalState | null; message?: string; kickoff?: boolean }> {
   const resolved = await resolveSessionDirectory(ctx, sessionID)
   if (resolved !== directory) {
@@ -778,33 +780,44 @@ async function applyAuthorizedGoalMutation(
   if (actionNeedsCompanionCheck(parsed.action)) await requireCompanionIdle(ctx, directory, sessionID)
   const store = new GoalStore(directory, { onTransition: createGoalTransitionNotifier(directory) })
   let goal = await store.load(sessionID)
+  if (!matchesGoalIdentity(goal, expectedGoal)) {
+    throw new Error("Goal identity or revision changed since the native command was admitted. Reissue the command; no Goal state was changed.")
+  }
   assertDirectLifecycleSessionMutable(goal, parsed.action)
+  const atomicExpected = goal ? { id: goal.id, revision: goal.revision, status: goal.status } : null
 
   const controlPlane = await applyOpenCode2ControlPlaneMutation(directory, sessionID, parsed)
   if (controlPlane?.ok === false) throw new Error(controlPlane.message)
   if (controlPlane) return controlPlane
 
   if (parsed.action === "pause") {
-    if (goal) {
-      goal = pauseGoal(goal)
-      await store.save(goal)
-    }
-    return { goal }
+    if (!goal) return { goal: null }
+    const result = await mutateGoal(store, sessionID, latest => {
+      if (!matchesGoalIdentity(latest, expectedGoal)) return null
+      assertDirectLifecycleSessionMutable(latest, parsed.action)
+      return pauseGoal(latest)
+    })
+    if (!result?.wrote) throw new Error("Goal changed before pause; reissue the command.")
+    return { goal: result.goal }
   }
 
   if (parsed.action === "clear") {
-    await store.clear(sessionID)
+    await store.clear(sessionID, { expectedGoal: atomicExpected })
     return { goal: null }
   }
 
   if (parsed.action === "resume") {
     if (!goal) throw new Error("No goal exists to resume. No Goal state was changed.")
-    if (goal.status === "budget_limited" && budgetLimitHits(goal.usage, goal.budget).length) {
-      throw new Error("Goal budget is still exhausted. Increase or clear the reached limit before resuming; no Goal state was changed.")
-    }
-    goal = resumeGoal(goal)
-    await store.save(goal)
-    return { goal }
+    const result = await mutateGoal(store, sessionID, latest => {
+      if (!matchesGoalIdentity(latest, expectedGoal)) return null
+      assertDirectLifecycleSessionMutable(latest, parsed.action)
+      if (latest.status === "budget_limited" && budgetLimitHits(latest.usage, latest.budget).length) {
+        throw new Error("Goal budget is still exhausted. Increase or clear the reached limit before resuming; no Goal state was changed.")
+      }
+      return resumeGoal(latest)
+    })
+    if (!result?.wrote) throw new Error("Goal changed before resume; reissue the command.")
+    return { goal: result.goal }
   }
 
   if (!parsed.objective) {
@@ -835,7 +848,7 @@ async function applyAuthorizedGoalMutation(
         await readGoalUnitIdentity(goal.unitRotation.command, directory),
       )
     }
-    await store.save(goal)
+    await store.save(goal, { expectedGoal: atomicExpected })
     return { goal }
   }
 
@@ -864,7 +877,7 @@ async function applyAuthorizedGoalMutation(
       await readGoalUnitIdentity(goal.unitRotation.command, directory),
     )
   }
-  await store.save(goal)
+  await store.save(goal, { expectedGoal: atomicExpected })
   return { goal }
 }
 
@@ -903,8 +916,8 @@ async function executeAuthorizedGoalControl(
     throw new Error("OpenCode Goals V2 lifecycle capability arguments do not match the authenticated direct command. No Goal state was changed.")
   }
 
+  const applied = await applyAuthorizedGoalMutation(ctx, sessionID, capability.directory, parsed, capability.expectedGoal)
   if (autonomousRuntime) clearOpenCode2GoalOwnership(autonomousRuntime, sessionID)
-  const applied = await applyAuthorizedGoalMutation(ctx, sessionID, capability.directory, parsed)
   const goal = applied.goal
   const shouldKickoff = Boolean(
     goal?.status === "active"
@@ -1030,7 +1043,13 @@ export async function executeOpenCode2DirectGoalCommand(
     }
   }
 
+  const expectedGoal: ExpectedGoalIdentity = goal ? { id: goal.id, revision: goal.revision } : null
   await interruptBeforeDirectMutation(ctx, input.sessionID, parsed.action)
+  const current = await loadDirectGoal(ctx, input.sessionID, directory)
+  if (!matchesGoalIdentity(current, expectedGoal)) {
+    throw new Error("Goal changed during command preparation; reissue the command.")
+  }
+  assertDirectLifecycleSessionMutable(current, parsed.action)
 
   if (typeof ctx.session.prompt !== "function") {
     throw new Error("OpenCode Goals V2 direct lifecycle requires session.prompt().")
@@ -1058,6 +1077,7 @@ export async function executeOpenCode2DirectGoalCommand(
     directory,
     command: raw,
     canonicalCommand: canonicalGoalCommand(parsed),
+    expectedGoal,
     action: parsed.action,
     createdAt: Date.now(),
     expiresAt: Date.now() + DIRECT_CAPABILITY_TTL_MS,

@@ -49,6 +49,15 @@ export type GoalRestoreResult =
   | { ok: false; reason: "already_current"; current: GoalState }
   | { ok: false; reason: "completed"; source: GoalArchiveRecord }
 
+/** Expected live identity for an authorized mutation, independent of telemetry generations. */
+export type ExpectedGoalIdentity = (Pick<GoalState, "id" | "revision"> & { status?: GoalState["status"] }) | null
+
+export function matchesGoalIdentity(current: GoalState | null, expected: ExpectedGoalIdentity): boolean {
+  return expected === null ? current === null :
+    current !== null && current.id === expected.id && current.revision === expected.revision &&
+    (expected.status === undefined || current.status === expected.status)
+}
+
 export interface GoalStoreOptions {
   processLockTimeoutMs?: number
   onTransition?: (goal: GoalState, reason: GoalStoreTransitionReason) => void
@@ -440,10 +449,13 @@ export class GoalStore {
     })
   }
 
-  async save(state: GoalState): Promise<void> {
+  async save(state: GoalState, options: { expectedGoal?: ExpectedGoalIdentity } = {}): Promise<void> {
     await this.#locked(state.sessionID, async () => {
       const file = this.fileFor(state.sessionID)
       const previous = await readStateFile(this.directory, file, state.sessionID)
+      if (options.expectedGoal !== undefined && !matchesGoalIdentity(previous, options.expectedGoal)) {
+        throw new GoalStoreConcurrencyError("stale_write", "authorized Goal identity changed before save", file)
+      }
       const expectedGeneration = storageGeneration(state)
       let nextGeneration: number
 
@@ -500,9 +512,13 @@ export class GoalStore {
     })
   }
 
-  async clear(sessionID: string): Promise<void> {
+  async clear(sessionID: string, options: { expectedGoal?: ExpectedGoalIdentity } = {}): Promise<void> {
     await this.#locked(sessionID, async () => {
-      const current = await readStateFile(this.directory, this.fileFor(sessionID), sessionID)
+      const file = this.fileFor(sessionID)
+      const current = await readStateFile(this.directory, file, sessionID)
+      if (options.expectedGoal !== undefined && !matchesGoalIdentity(current, options.expectedGoal)) {
+        throw new GoalStoreConcurrencyError("stale_write", "authorized Goal identity changed before clear", file)
+      }
       if (current) await this.#archive(current, "cleared")
       await removeStorageFile(this.directory, this.fileFor(sessionID))
     })

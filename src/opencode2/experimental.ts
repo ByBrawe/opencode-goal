@@ -233,10 +233,22 @@ function sessionIDFromEvent(event: unknown): string | undefined {
   )
 }
 
+// Bound read-only host queries without assuming that older hosts honor an
+// AbortSignal. A failed lookup is not permission to read or mutate a shard.
+async function withinGoalHostWait<T>(label: string, work: () => T | Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`GoalX ${label} timed out`)), timeoutMs)
+    })
+    return await Promise.race([Promise.resolve().then(work), timeout])
+  } finally { if (timer !== undefined) clearTimeout(timer) }
+}
+
 async function resolveSessionDirectory(ctx: OpenCode2ExperimentalContext, sessionID: string): Promise<string> {
   let session: unknown
   try {
-    session = await ctx.session.get({ sessionID })
+    session = await withinGoalHostWait("session location lookup", () => ctx.session.get({ sessionID }), 5000)
   } catch {
     session = undefined
   }
@@ -249,7 +261,7 @@ async function resolveSessionDirectory(ctx: OpenCode2ExperimentalContext, sessio
   // where they were loaded, so fail closed unless session.get resolves it.
   const directory = firstString(location?.directory, sessionRecord?.directory, data?.directory)
   const resolvedID = firstString(sessionRecord?.id, data?.id)
-  if (!directory || !path.isAbsolute(directory) || (resolvedID !== undefined && resolvedID !== sessionID)) {
+  if (!directory || !path.isAbsolute(directory) || resolvedID !== sessionID) {
     throw new Error("OpenCode Goals V2 adapter could not resolve the session location.directory; no Goal state was read or written.")
   }
   return path.resolve(directory)
@@ -1298,6 +1310,7 @@ export const OpenCode2GoalsExperimental = {
     })
     const lifecycleAbort = new AbortController()
     function revokeEventAuthority() {
+      if (runtime.authorityLost) return
       runtime.authorityLost = true
       semanticVerifier.revoke()
       runtime.capabilities.clear()
@@ -1349,7 +1362,13 @@ export const OpenCode2GoalsExperimental = {
         backgroundWaitTimers.clear()
         deferredBackground.clear()
         handoffDispatching.clear()
-        await lifecycleTask?.catch(() => undefined)
+        if (lifecycleTask) {
+          // Some old hosts never settle next()/return() after an abort.
+          // Authority was already revoked; report an incomplete shutdown
+          // instead of hanging the entire plugin reload.
+          await withinGoalHostWait("event stream cleanup", () => lifecycleTask!, 5000)
+            .catch(error => console.warn("[GoalX]", String(error)))
+        }
       })
       revokeEventAuthority()
       lifecycleAbort.abort()
@@ -2248,10 +2267,23 @@ export const OpenCode2GoalsExperimental = {
           const events = ctx.event!.subscribe({ signal: lifecycleAbort.signal })
           for await (const event of events) {
             if (lifecycleAbort.signal.aborted) break
+            const type = firstString(record(event)?.type)
+            if (type === "location.shutdown") {
+              const location = nestedRecord(event, "location")
+              const reported = firstString(location?.directory, nestedRecord(event, "data")?.directory)
+              const own = firstString(ctx.location?.directory)
+              // Another worktree's shutdown is not our lifecycle's terminal.
+              // Missing location is ambiguous, so revoke conservatively.
+              if (!reported || !own || path.relative(path.resolve(own), path.resolve(reported)) === "") {
+                revokeEventAuthority()
+                lifecycleAbort.abort()
+                break
+              }
+              continue
+            }
             semanticVerifier.observeEvent(event)
             const boundary = inspectOpenCode2AuthorityBoundary(runtime, compactionRuntime, event)
             const sessionID = boundary.sessionID
-            const type = firstString(record(event)?.type)
             const data = nestedRecord(event, "data")
             let completedTelemetry: ReturnType<typeof finishOpenCode2TelemetryExecution>
             if (sessionID) observeOpenCode2CompactionReason(hostLimitRuntime, sessionID, event)
@@ -2315,7 +2347,14 @@ export const OpenCode2GoalsExperimental = {
               backgroundPending.delete(sessionID)
               backgroundChildren.delete(sessionID)
               forgetBackgroundContinuation(sessionID)
+              const handoffTimer = handoffRetryTimers.get(sessionID)
+              if (handoffTimer !== undefined) clearTimeout(handoffTimer)
+              handoffRetryTimers.delete(sessionID)
               autonomousDispatching.delete(sessionID)
+              handoffDispatching.delete(sessionID)
+              // Remove a deleted child from all parent's observed background
+              // sets; do not treat deletion alone as proof the parent is idle.
+              for (const children of backgroundChildren.values()) children.delete(sessionID)
               continue
             }
             if (!autonomousEnabled || !sessionID) continue

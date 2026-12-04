@@ -795,7 +795,7 @@ async function applyAuthorizedGoalMutation(
   assertDirectLifecycleSessionMutable(goal, parsed.action)
   const atomicExpected = goal ? { id: goal.id, revision: goal.revision, status: goal.status } : null
 
-  const controlPlane = await applyOpenCode2ControlPlaneMutation(directory, sessionID, parsed)
+  const controlPlane = await applyOpenCode2ControlPlaneMutation(directory, sessionID, parsed, { expectedGoal })
   if (controlPlane?.ok === false) throw new Error(controlPlane.message)
   if (controlPlane) return controlPlane
 
@@ -1024,15 +1024,19 @@ export async function executeOpenCode2DirectGoalCommand(
   if (OPENCODE2_EXTRA_MUTATION_ACTIONS.has(parsed.action)) {
     await interruptBeforeDirectMutation(ctx, input.sessionID, parsed.action)
     // The preceding host calls can race with a location move or peer admission.
-    await loadDirectGoal(ctx, input.sessionID, directory)
+    const latest = await loadDirectGoal(ctx, input.sessionID, directory)
+    const expectedGoal: ExpectedGoalIdentity = goal ? { id: goal.id, revision: goal.revision, status: goal.status } : null
+    if (["budget", "restore", "next"].includes(parsed.action) && !matchesGoalIdentity(latest, expectedGoal)) {
+      throw new Error("Goal changed before administration; refresh and reissue the command.")
+    }
     if (actionNeedsCompanionCheck(parsed.action)) await requireCompanionIdle(ctx, directory, input.sessionID)
     requireLifecycleAuthority(runtime)
-    const applied = await applyOpenCode2ControlPlaneMutation(directory, input.sessionID, parsed)
+    const applied = await applyOpenCode2ControlPlaneMutation(directory, input.sessionID, parsed, { expectedGoal })
     if (!applied) {
       throw new Error(`OpenCode Goals V2 direct admin command did not handle /goalx ${parsed.action}. No Goal state was changed.`)
     }
     if (applied.ok === false) throw new Error(applied.message)
-    await options.onAdminMutation?.(input.sessionID, parsed, applied)
+    if (!runtime.authorityLost) await options.onAdminMutation?.(input.sessionID, parsed, applied)
     // Queue/budget/history maintenance must not steer an ongoing Goal, and a
     // just-activated Goal already has its own continuation. Do not enqueue
     // a presentation prompt that can supersede its last-user-message owner.
@@ -2541,10 +2545,14 @@ export const OpenCode2GoalsExperimental = {
               }
 
               if (observedGoal.status === "completed") {
+                if (lifecycleAbort.signal.aborted || backgroundPending.has(sessionID)) continue
+                if (await companionReservation(ctx, directory, sessionID)) continue
+                if (lifecycleAbort.signal.aborted || backgroundPending.has(sessionID) || runtime.activeExecutionGenerationBySession.has(sessionID)) continue
                 const promoted = await applyOpenCode2ControlPlaneMutation(
                   directory,
                   sessionID,
                   parseGoalCommand("next"),
+                  { expectedGoal: { id: observedGoal.id, revision: observedGoal.revision, status: "completed" } },
                 )
                 if (promoted?.kickoff && promoted.goal?.status === "active") {
                   await scheduleAutonomousContinuation(

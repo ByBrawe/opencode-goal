@@ -14,7 +14,7 @@ import { formatGoalSequence } from "../opencode/sequence.js"
 import { createGoalTransitionNotifier } from "../opencode/notify.js"
 import { diagnoseGoalStorage } from "../persistence/diagnostics.js"
 import { GoalSequenceStore } from "../persistence/sequence-store.js"
-import { GoalStore, mutateGoal } from "../persistence/store.js"
+import { GoalStore, matchesGoalIdentity, mutateGoal, type ExpectedGoalIdentity } from "../persistence/store.js"
 import { applyGoalBudget } from "../runtime/accounting.js"
 
 export type OpenCode2ControlPlaneResult = {
@@ -114,6 +114,7 @@ export async function applyOpenCode2ControlPlaneMutation(
   directory: string,
   sessionID: string,
   parsed: ParsedGoalCommand,
+  options: { expectedGoal?: ExpectedGoalIdentity } = {},
 ): Promise<OpenCode2ControlPlaneResult | undefined> {
   const store = new GoalStore(directory, { onTransition: createGoalTransitionNotifier(directory) })
 
@@ -129,6 +130,7 @@ export async function applyOpenCode2ControlPlaneMutation(
     let beforeStatus = goal.status
     const result = await mutateGoal(store, sessionID, latest => {
       if (latest.id !== goal.id || latest.revision !== goal.revision
+        || (options.expectedGoal !== undefined && !matchesGoalIdentity(latest, options.expectedGoal))
         || ["handoff_pending", "handed_off"].includes(latest.status)) return null
       beforeStatus = latest.status
       return applyGoalBudget(latest, patch)
@@ -151,7 +153,7 @@ export async function applyOpenCode2ControlPlaneMutation(
   }
 
   if (parsed.action === "restore") {
-    const result = await store.restore(sessionID, parsed.goalIDPrefix!)
+    const result = await store.restore(sessionID, parsed.goalIDPrefix!, Date.now(), options)
     return {
       goal: result.ok ? result.goal : await store.load(sessionID),
       message: formatRestoreResult(result, parsed.goalIDPrefix!),
@@ -218,7 +220,7 @@ export async function applyOpenCode2ControlPlaneMutation(
   }
 
   if (parsed.action === "next") {
-    const result = await sequence.promoteNext(sessionID)
+    const result = await sequence.promoteNext(sessionID, Date.now(), options)
     if (result.ok) {
       return {
         goal: result.goal,

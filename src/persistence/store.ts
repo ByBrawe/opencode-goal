@@ -48,6 +48,7 @@ export type GoalRestoreResult =
   | { ok: false; reason: "live_unfinished"; current: GoalState }
   | { ok: false; reason: "already_current"; current: GoalState }
   | { ok: false; reason: "completed"; source: GoalArchiveRecord }
+  | { ok: false; reason: "handoff"; source: GoalArchiveRecord }
 
 /** Expected live identity for an authorized mutation, independent of telemetry generations. */
 export type ExpectedGoalIdentity = (Pick<GoalState, "id" | "revision"> & { status?: GoalState["status"]; storageGeneration?: number }) | null
@@ -420,7 +421,7 @@ export class GoalStore {
     })
   }
 
-  async restore(sessionID: string, goalIDPrefix: string, now = Date.now()): Promise<GoalRestoreResult> {
+  async restore(sessionID: string, goalIDPrefix: string, now = Date.now(), options: { expectedGoal?: ExpectedGoalIdentity } = {}): Promise<GoalRestoreResult> {
     return await this.#locked(sessionID, async () => {
       const normalized = goalIDPrefix.trim().toLowerCase()
       const records = await this.#history(sessionID)
@@ -430,9 +431,19 @@ export class GoalStore {
 
       const source = matches[0]!
       const current = await readStateFile(this.directory, this.fileFor(sessionID), sessionID)
+      if (options.expectedGoal !== undefined && !matchesGoalIdentity(current, options.expectedGoal)) {
+        throw new GoalStoreConcurrencyError("stale_write", "authorized Goal identity changed before restore", this.fileFor(sessionID))
+      }
       if (current && current.status !== "completed") return { ok: false, reason: "live_unfinished", current }
       if (current?.id === source.goalID) return { ok: false, reason: "already_current", current }
       if (source.goal.status === "completed") return { ok: false, reason: "completed", source }
+      // An archive is not authority to reopen a predecessor or an unresolved
+      // handoff. Its native message/session may still belong to another owner.
+      const rotation = source.goal.unitRotation
+      if (["handed_off", "handoff_pending"].includes(source.goal.status) || rotation?.nextSessionID
+        || (rotation?.handoff && rotation.handoff.phase !== "dispatched")) {
+        return { ok: false, reason: "handoff", source }
+      }
 
       if (current) await this.#archive(current, "replaced")
       const nextGeneration = Math.max(storageGeneration(source.goal), storageGeneration(current)) + 1

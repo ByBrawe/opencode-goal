@@ -144,6 +144,9 @@ export function formatRestoreResult(result: GoalRestoreResult, selector: string)
   if (result.reason === "already_current") {
     return `Goal ${result.current.id} is already the current Goal. Nothing was restored.\n${formatDetailedGoalStatus(result.current)}`
   }
+  if (result.reason === "handoff") {
+    return `Archived goal ${result.source.goalID} belongs to a transferred or unresolved session handoff and cannot be restored here. Review the successor session or create a new Goal.`
+  }
   return `Archived goal ${result.source.goalID} is already completed and cannot be restored. Inspect it with /goal history ${result.source.goalID.slice(0, 12)}.`
 }
 

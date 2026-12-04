@@ -13,7 +13,7 @@ import type {
 } from "../domain/sequence.js"
 import type { GoalState } from "../domain/types.js"
 import { acquireGoalStoreProcessLock } from "./process-lock.js"
-import { assertGoalStoragePathSafe, GoalStore, GoalStoreIntegrityError, type GoalArchiveRecord } from "./store.js"
+import { assertGoalStoragePathSafe, GoalStore, GoalStoreIntegrityError, GoalStoreConcurrencyError, matchesGoalIdentity, type ExpectedGoalIdentity, type GoalArchiveRecord } from "./store.js"
 
 function shard(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 32)
@@ -227,13 +227,16 @@ export class GoalSequenceStore {
     })
   }
 
-  async promoteNext(sessionID: string, now = Date.now()): Promise<GoalSequencePromotionResult> {
+  async promoteNext(sessionID: string, now = Date.now(), options: { expectedGoal?: ExpectedGoalIdentity } = {}): Promise<GoalSequencePromotionResult> {
     return await this.#locked(sessionID, async () => {
       let sequence = await this.load(sessionID)
       const head = sequence.items[0]
       if (!head) return { ok: false, reason: "empty" }
 
       const current = await this.goals.load(sessionID)
+      if (options.expectedGoal !== undefined && !matchesGoalIdentity(current, options.expectedGoal)) {
+        throw new GoalStoreConcurrencyError("stale_write", "authorized Goal identity changed before queue promotion", this.goals.fileFor(sessionID))
+      }
       if (current?.id === head.id) {
         sequence = nextSequence(sequence, sequence.items.slice(1), now)
         await writeAtomic(this.directory, this.fileFor(sessionID), sequence)

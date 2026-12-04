@@ -65,14 +65,17 @@ function validOwner(value: unknown): value is LockOwner {
   if (!value || typeof value !== "object") return false
   const owner = value as Partial<LockOwner>
   return owner.schemaVersion === 1
-    && Number.isInteger(owner.pid)
+    && Number.isSafeInteger(owner.pid)
     && Number(owner.pid) > 0
+    && Number(owner.pid) <= 2_147_483_647
     && typeof owner.token === "string"
-    && owner.token.length > 0
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(owner.token)
     && typeof owner.acquiredAt === "number"
     && Number.isFinite(owner.acquiredAt)
+    && owner.acquiredAt > 0
     && typeof owner.candidateName === "string"
-    && /^\.[a-z-]+-\d+-[0-9a-f-]+\.json$/i.test(owner.candidateName)
+    && (owner.candidateName === `.lock-owner-${owner.pid}-${owner.token}.json`
+      || owner.candidateName === `.cleanup-owner-${owner.pid}-${owner.token}.json`)
     && path.basename(owner.candidateName) === owner.candidateName
 }
 
@@ -85,7 +88,12 @@ async function readOwner(file: string): Promise<LockOwner | null> {
   let raw: string
   for (let attempt = 0; ; attempt += 1) {
     try {
+      const stat = await fs.lstat(file)
+      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 4096) {
+        throw new GoalStoreConcurrencyError("lock_corrupt", `unexpected lock file type or size at ${file}`, file)
+      }
       raw = await fs.readFile(file, "utf8")
+      if (Buffer.byteLength(raw, "utf8") > 4096) throw new GoalStoreConcurrencyError("lock_corrupt", `oversized lock owner at ${file}`, file)
       break
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code
@@ -197,7 +205,9 @@ async function assertSafeLockFile(target: string, assertSafe: (target: string) =
   await assertSafeWithRaceRetry(path.dirname(target), assertSafe)
   const stat = await lstatLockFile(target)
   if (!stat) return
-  if (stat.isSymbolicLink()) await assertSafeWithRaceRetry(target, assertSafe)
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new GoalStoreConcurrencyError("lock_corrupt", `unexpected lock file type at ${target}`, target)
+  }
 }
 
 async function createCandidate(
@@ -254,6 +264,7 @@ async function sameOwner(file: string, expected: LockOwner): Promise<boolean> {
 async function recoverDeadOwner(
   input: GoalStoreProcessLockInput,
   stale: LockOwner,
+  depth = 0,
 ): Promise<boolean> {
   const cleanupFile = `${input.lockFile}.cleanup`
   const cleanup = ownerFor("cleanup-owner")
@@ -261,11 +272,23 @@ async function recoverDeadOwner(
   let claimed = false
   try {
     claimed = await linkClaim(cleanupCandidate, cleanupFile, input.assertSafe)
-    if (!claimed) return false
+    if (!claimed) {
+      // A cleanup winner can itself crash. Recover its election through a
+      // separate owner-verified election rather than unlinking a live lock.
+      const existing = await readOwner(cleanupFile)
+      if (existing && !pidAlive(existing.pid)) {
+        if (depth >= 6) {
+          throw new GoalStoreConcurrencyError("lock_timeout", "too many orphaned cleanup elections; inspect lock storage", cleanupFile)
+        }
+        await recoverDeadOwner({ ...input, lockFile: cleanupFile }, existing, depth + 1)
+      }
+      return false
+    }
 
     // Only the process that owns the cleanup hard-link may remove a dead lock.
     // Re-read after claiming so a previously observed owner can never be used as
     // authority after the cleanup election boundary.
+    await assertSafeLockFile(input.lockFile, input.assertSafe)
     const current = await readOwner(input.lockFile)
     if (!current) return true
     if (current.token !== stale.token || current.pid !== stale.pid) return false
@@ -296,7 +319,7 @@ export async function acquireGoalStoreProcessLock(input: GoalStoreProcessLockInp
 
   const owner = ownerFor("lock-owner")
   const candidate = await createCandidate(input.lockRoot, owner, input.assertSafe)
-  const startedAt = Date.now()
+  const startedAt = performance.now()
   let acquired = false
 
   try {
@@ -307,29 +330,37 @@ export async function acquireGoalStoreProcessLock(input: GoalStoreProcessLockInp
       }
 
       const current = await readOwner(input.lockFile)
-      if (!current) continue
-      if (!pidAlive(current.pid)) await recoverDeadOwner(input, current)
+      if (current && !pidAlive(current.pid)) await recoverDeadOwner(input, current)
 
-      if (Date.now() - startedAt >= input.timeoutMs) {
+      if (performance.now() - startedAt >= input.timeoutMs) {
         throw new GoalStoreConcurrencyError(
           "lock_timeout",
-          `timed out after ${input.timeoutMs}ms; another process (pid ${current.pid}) still owns this Goal session's storage lease. Separate OpenCode sessions in the same project directory use independent leases.`,
+          `timed out after ${input.timeoutMs}ms; another writer${current ? ` (pid ${current.pid})` : ""} may still own this Goal session's storage lease. Separate OpenCode sessions in the same project directory use independent leases.`,
           input.lockFile,
         )
       }
       await sleep(POLL_MS)
     }
 
+    let released = false
+    let releaseTask: Promise<void> | undefined
     return {
       token: owner.token,
-      release: async () => {
+      release: () => {
+        if (released) return Promise.resolve()
+        if (releaseTask) return releaseTask
+        releaseTask = (async () => {
+        await assertSafeLockFile(input.lockFile, input.assertSafe)
         const current = await readOwner(input.lockFile)
         if (!current || current.token !== owner.token || current.pid !== owner.pid) {
           throw new GoalStoreConcurrencyError("lock_lost", "session storage lease ownership changed before release", input.lockFile)
         }
         await assertSafeLockFile(input.lockFile, input.assertSafe)
         await removeWithRetry(input.lockFile)
+        released = true
         await removeWithRetry(candidate).catch(() => undefined)
+        })().finally(() => { releaseTask = undefined })
+        return releaseTask
       },
     }
   } catch (error) {

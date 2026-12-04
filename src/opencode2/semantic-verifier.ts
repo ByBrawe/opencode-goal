@@ -209,6 +209,17 @@ export function createOpenCode2SemanticVerifierRuntime(
   const resultSignals = new Map<string, () => void>()
   const failureSignals = new Map<string, (error: SemanticVerifierUnavailableError) => void>()
   const verifierSessions = new Set<string>()
+  let authorityRevoked = false
+  function requireAuthority() {
+    if (authorityRevoked) throw new SemanticVerifierUnavailableError("GoalX verifier authority was revoked; reload OpenCode before starting another audit")
+  }
+  function revoke() {
+    authorityRevoked = true
+    submitted.clear()
+    for (const reject of failureSignals.values()) reject(new SemanticVerifierUnavailableError("GoalX verifier authority was revoked"))
+    // Keep verifierSessions until their cleanup settles: the context hook
+    // must continue restricting those children even after authority loss.
+  }
   const timeoutMs = Number.isFinite(options.timeoutMs) && Number(options.timeoutMs) > 0
     ? Number(options.timeoutMs)
     : DEFAULT_VERIFIER_TIMEOUT_MS
@@ -256,6 +267,7 @@ export function createOpenCode2SemanticVerifierRuntime(
       additionalProperties: false,
     },
     execute: async (args: any, context: any) => {
+      requireAuthority()
       const childID = firstString(context?.sessionID)
       if (!childID) {
         return { output: { message: "Rejected: verifier result is missing a session identity." }, content: "Rejected: verifier result is missing a session identity." }
@@ -311,7 +323,7 @@ export function createOpenCode2SemanticVerifierRuntime(
     }
 
     if (event?.tools && typeof event.tools === "object") {
-      const allowed = new Set(["read", "glob", "grep", OPENCODE2_VERIFIER_RESULT_TOOL])
+      const allowed = new Set(authorityRevoked ? ["read", "glob", "grep"] : ["read", "glob", "grep", OPENCODE2_VERIFIER_RESULT_TOOL])
       for (const name of Object.keys(event.tools)) {
         if (!allowed.has(name)) delete event.tools[name]
       }
@@ -325,6 +337,7 @@ export function createOpenCode2SemanticVerifierRuntime(
     goal: GoalState,
     verifyOptions: { currentMessageID?: string; timeoutMs?: number; allowTimeoutRetry?: boolean } = {},
   ): Promise<GoalState> {
+    requireAuthority()
     const semantic = goal.requirements.filter((item) => item.required && item.verification === "semantic")
     if (semantic.length === 0) return goal
     if (typeof session.create !== "function" || typeof session.prompt !== "function") {
@@ -341,6 +354,7 @@ export function createOpenCode2SemanticVerifierRuntime(
       ...semanticVerifierHostEvidence(goal, verifyOptions.currentMessageID),
       ...await collectHostAbsenceEvidence(root, goal),
     ]
+    requireAuthority()
     let childID = ""
     let retryAfterTimeout = false
     let primaryTimeoutMessage: string | undefined
@@ -359,7 +373,14 @@ export function createOpenCode2SemanticVerifierRuntime(
         throw new SemanticVerifierUnavailableError(`semantic verifier session creation failed: ${String(error)}`)
       }
       childID = firstString(record(created)?.id, record(record(created)?.data)?.id) ?? ""
-      if (!childID) throw new SemanticVerifierUnavailableError("OpenCode did not return a verifier session id")
+      if (!childID || childID === parentSessionID || verifierSessions.has(childID)) {
+        childID = ""
+        throw new SemanticVerifierUnavailableError("OpenCode did not return a distinct verifier child session id")
+      }
+      // Restrict the child as soon as it exists, including while model
+      // selection is pending or lifecycle authority has just been revoked.
+      verifierSessions.add(childID)
+      requireAuthority()
 
       if (options.model) {
         if (typeof session.switchModel !== "function") {
@@ -380,7 +401,7 @@ export function createOpenCode2SemanticVerifierRuntime(
         }
       }
 
-      verifierSessions.add(childID)
+      requireAuthority()
       pending.set(childID, {
         auditToken,
         parentSessionID,
@@ -396,6 +417,9 @@ export function createOpenCode2SemanticVerifierRuntime(
       const failureSignal = new Promise<never>((_resolve, reject) => {
         rejectFailure = reject
       })
+      // A failure or revocation may arrive before admission returns and
+      // before the execution race attaches its rejection handler.
+      void failureSignal.catch(() => undefined)
       failureSignals.set(childID, rejectFailure)
 
       const text = semanticVerificationPrompt(goal, auditToken, hostEvidenceRecords)
@@ -423,6 +447,7 @@ export function createOpenCode2SemanticVerifierRuntime(
       }
       const messageID = firstString(record(admitted)?.id, record(record(admitted)?.data)?.id)
       if (!messageID) throw new SemanticVerifierUnavailableError("OpenCode did not return a verifier prompt message id")
+      requireAuthority()
 
       try {
         const resumed = Promise.resolve(session.prompt({
@@ -446,11 +471,12 @@ export function createOpenCode2SemanticVerifierRuntime(
           ]),
           deadlineMs,
         )
+        requireAuthority()
         if (typeof session.wait === "function") {
           await withinVerifierDeadline(
             session,
             childID,
-            Promise.resolve(session.wait({ sessionID: childID })).then(() => undefined),
+            Promise.race([Promise.resolve(session.wait({ sessionID: childID })).then(() => undefined), failureSignal]),
             deadlineMs,
           )
         }
@@ -460,15 +486,17 @@ export function createOpenCode2SemanticVerifierRuntime(
         throw new SemanticVerifierUnavailableError(`semantic verifier dispatch failed: ${String(error)}`)
       }
 
+      requireAuthority()
       const result = submitted.get(childID)
       if (!result || result.auditToken !== auditToken) {
         throw new Error("semantic verifier did not submit a valid result")
       }
       const corroborated = await corroborateSemanticVerifierEvidence(root, goal, result.results, hostEvidenceRecords)
+      requireAuthority()
       const processGuarded = guardSemanticProcessResults(goal, corroborated, hostEvidenceRecords)
       return applySemanticVerifierResults(goal, processGuarded)
     } catch (error) {
-      retryAfterTimeout = allowTimeoutRetry
+      retryAfterTimeout = !authorityRevoked && allowTimeoutRetry
         && error instanceof SemanticVerifierUnavailableError
         && /semantic verifier timed out after \d+ms/.test(error.message)
       if (retryAfterTimeout && error instanceof SemanticVerifierUnavailableError) {
@@ -481,16 +509,28 @@ export function createOpenCode2SemanticVerifierRuntime(
         submitted.delete(childID)
         resultSignals.delete(childID)
         failureSignals.delete(childID)
-        verifierSessions.delete(childID)
+        // Preserve the read-only context restriction until the native child
+        // has actually been removed. A lost response is not proof of removal.
+        if (authorityRevoked) await abortVerifier(session, childID)
         const remove = session.remove ?? session.delete
+        let removed = false
         await bestEffortWithin(
           typeof remove === "function"
-            ? () => Promise.resolve(remove.call(session, { sessionID: childID }))
+            ? async () => {
+                const response = await remove.call(session, { sessionID: childID })
+                const item = record(response)
+                if (response !== false && item?.accepted !== false && !item?.error) {
+                  removed = true
+                  verifierSessions.delete(childID)
+                }
+              }
             : undefined,
         )
+        if (removed) verifierSessions.delete(childID)
       }
     }
 
+    requireAuthority()
     const retryTimeoutMs = Math.min(deadlineMs, VERIFIER_TIMEOUT_RETRY_MAX_MS)
     try {
       return await verify(parentSessionID, goal, {
@@ -510,6 +550,7 @@ export function createOpenCode2SemanticVerifierRuntime(
 
   return {
     resultTool,
+    revoke,
     observeEvent,
     handleContext,
     verify,

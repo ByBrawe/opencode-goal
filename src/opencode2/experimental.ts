@@ -1288,6 +1288,7 @@ export const OpenCode2GoalsExperimental = {
     const lifecycleAbort = new AbortController()
     function revokeEventAuthority() {
       runtime.authorityLost = true
+      semanticVerifier.revoke()
       runtime.capabilities.clear()
       runtime.armedBySession.clear()
       runtime.activeExecutionGenerationBySession.clear()
@@ -2855,6 +2856,9 @@ export const OpenCode2GoalsExperimental = {
 
     try {
       await ctx.session.hook("context", async (event: any) => {
+        // The verifier must keep its read-only context even when the parent
+        // lifecycle has lost all authority to resume or mutate Goals.
+        if (semanticVerifier.handleContext(event)) return
         if (runtime.authorityLost) {
           removeControlTool(event)
           removeModelResumeTool(event)
@@ -2862,8 +2866,6 @@ export const OpenCode2GoalsExperimental = {
           if (event?.tools && typeof event.tools === "object") delete event.tools[OPENCODE2_VERIFIER_RESULT_TOOL]
           return
         }
-        if (semanticVerifier.handleContext(event)) return
-
         await observeContextModelLimits(event)
         if (runtime.authorityLost) {
           removeControlTool(event)
@@ -2899,8 +2901,20 @@ export const OpenCode2GoalsExperimental = {
         }
 
         await injectPersistedContext(event, true)
+        if (runtime.authorityLost) {
+          removeControlTool(event)
+          removeModelResumeTool(event)
+          workTools.hideFrom(event)
+          return
+        }
         if (autonomousEnabled) {
           await handleModelResumeContext(event)
+          if (runtime.authorityLost) {
+            removeControlTool(event)
+            removeModelResumeTool(event)
+            workTools.hideFrom(event)
+            return
+          }
           workTools.handleContext(event)
         } else {
           removeModelResumeTool(event)

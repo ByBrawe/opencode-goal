@@ -89,8 +89,11 @@ export function createUnitHandoffTarget(
 ): GoalState {
   const rotation = baseRotation(source)
   const messageID = `msg_goal_handoff_${randomUUID().replaceAll("-", "")}`
+  // Historical notes remain, but a source-session observation or active
+  // timestamp must not be presented as fresh progress in its successor.
+  const {hostProgressObservation:_hostProgress,activeSince:_activeSince,...rest}=source
   return {
-    ...source,
+    ...rest,
     sessionID: targetSessionID,
     status: "handoff_pending",
     stopReason: "Prepared bounded-session handoff; source session still owns continuation until terminal handoff is persisted.",
@@ -165,6 +168,7 @@ export function activateUnitHandoffTarget(target: GoalState, now = Date.now()): 
   return {
     ...rest,
     status: "active",
+    activeSince: now,
     pendingContinuation: true,
     unitRotation: {
       ...target.unitRotation!,

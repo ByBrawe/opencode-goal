@@ -96,6 +96,7 @@ export function applyGoalBudget(goal: GoalState, patch: Partial<GoalBudget>, now
     ...rest,
     budget,
     status,
+    ...(status==="active" && goal.status!=="active" ? {activeSince:now} : {}),
     ...(stopReason ? { stopReason } : {}),
     updatedAt: now,
   }

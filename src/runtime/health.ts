@@ -10,6 +10,7 @@ type HealthInput = {
   sessionID?: string
   revision?: number
   revisionStartedAt?: number
+  activeSince?: number
   hostProgressObservation?: unknown
   pendingContinuation?: boolean
   infrastructureRecovery?: {kind?: string; reason?: string; nextRetryAt?: number}
@@ -20,7 +21,7 @@ export const GOAL_QUIET_REVIEW_MS = 30 * 60_000
 const RETRY_OVERDUE_MS = 5 * 60_000
 
 function timestamp(value: unknown, now: number): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= now ? value : undefined
+  return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= now && value <= 8.64e15 ? value : undefined
 }
 
 /** Only the structured host field is authoritative for advisory age. A
@@ -62,14 +63,21 @@ export function describeGoalHealth(goal: HealthInput, now = Date.now()): {status
   const phase = goal.unitRotation?.handoff?.phase
   if (phase && phase !== "dispatched") return {status:"review",detail:"Session handoff is unresolved (" + phase + "). Inspect the source and successor."}
   const lastHost = currentHostProgress(goal,now)?.observedAt
-  const baseline = lastHost ?? timestamp(goal.revisionStartedAt,now) ??
+  const started=timestamp(goal.revisionStartedAt,now) ??
     (goal.revision===1 ? timestamp(goal.createdAt,now) : undefined)
+  const active=timestamp(goal.activeSince,now)
+  const activation=active!==undefined && (started===undefined || active>=started) ? active : undefined
+  const observationStart=activation??started
+  const observedSinceActivation=lastHost!==undefined && (observationStart===undefined || lastHost>=observationStart)
+  const baseline=observedSinceActivation?lastHost:observationStart
   const lastUpdate = timestamp(goal.updatedAt,now)
   const age = baseline === undefined ? undefined : now - baseline
   const quiet = lastUpdate === undefined ? "" : " Last state update " + elapsed(now-lastUpdate) + " ago."
+  const hostDetail=lastHost===undefined ? "No recent host progress timestamp is available."
+    : "Last recorded host progress " + elapsed(now-lastHost) + " ago." + (observedSinceActivation?"":" (before this activation).")
   if (age !== undefined && age >= GOAL_QUIET_REVIEW_MS) {
-    return {status:"review",detail:(lastHost === undefined ? "No recorded host progress for this revision (" + elapsed(age) + ")." : "Last recorded host progress " + elapsed(age) + " ago.") + quiet + " Inspect the native session; this is not proof of a stalled execution."}
+    return {status:"review",detail:(observedSinceActivation?hostDetail:"No recorded host progress since "+(activation!==undefined?"activation":"revision start")+" ("+elapsed(age)+").") + quiet + " Inspect the native session; this is not proof of a stalled execution."}
   }
   if (goal.pendingContinuation) return {status:"waiting",detail:"Continuation marker is pending; not proof of a running model." + quiet}
-  return {status:"recorded",detail:(lastHost === undefined ? "No recent host progress timestamp is available." : "Last recorded host progress " + elapsed(now-lastHost) + " ago.") + quiet + " Live execution is not verified."}
+  return {status:"recorded",detail:hostDetail + quiet + " Live execution is not verified."}
 }

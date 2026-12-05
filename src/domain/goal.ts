@@ -119,6 +119,7 @@ export function createGoal(input: {
     observedProgressRevision: 0,
     progressFingerprints: [],
     revisionStartedAt: now,
+    activeSince: now,
     stalledTurns: 0,
     progressNotes: [],
     storageGeneration: 0,
@@ -222,8 +223,8 @@ export function pauseGoal(goal: GoalState, reason = "paused by user", now = Date
 
 export function waitForUserGoal(goal: GoalState, input: { reason: string; needed?: string; now?: number }): GoalState {
   if (goal.status === "completed" || goal.status === "handed_off" || goal.status === "handoff_pending") return goal
-  const reason = input.reason.replace(/\\s+/g, " ").trim()
-  const needed = (input.needed ?? "").replace(/\\s+/g, " ").trim()
+  const reason = input.reason.replace(/\s+/g, " ").trim()
+  const needed = (input.needed ?? "").replace(/\s+/g, " ").trim()
   if (!reason) throw new Error("waiting-user reason must not be empty")
   const { blockerAudit: _blockerAudit, infrastructureRecovery: _infrastructureRecovery, skipNextStallCheck: _skipNextStallCheck, ...rest } = goal
   return {
@@ -247,5 +248,6 @@ export function resumeGoal(goal: GoalState, now = Date.now()): GoalState {
     skipNextStallCheck: _skipNextStallCheck,
     ...rest
   } = goal
-  return { ...rest, status: "active", stalledTurns: 0, observedProgressRevision: goal.progressRevision, updatedAt: now }
+  return { ...rest, status: "active", stalledTurns: 0, observedProgressRevision: goal.progressRevision,
+    ...(goal.status!=="active" ? {activeSince:now} : {}), updatedAt: now }
 }

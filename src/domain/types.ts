@@ -267,6 +267,8 @@ export interface GoalState {
   hostProgressObservation?: { sessionID: string; goalRevision: number; observedAt: number; source: string }
   /** Current revision creation time, separate from telemetry and state updates. */
   revisionStartedAt?: number
+  /** Last transition into active in this session/revision. Advisory only. */
+  activeSince?: number
   stalledTurns: number
   /** One-shot host marker: the Goal was activated at an idle boundary and still needs its first continuation dispatch. */
   pendingContinuation?: boolean

@@ -5,6 +5,7 @@ import { reportBlocker } from "../runtime/blocker.js"
 import { runConfiguredChecks } from "../runtime/checks.js"
 import { addProgressNote } from "../runtime/progress.js"
 import { completeGoal, completionSnapshotIdentity } from "../verification/audit.js"
+import { retainEvidenceRecords } from "../verification/retention.js"
 import { fileRequirementOutcomes, verifyDeclaredFiles } from "../verification/contracts.js"
 import { proveRequirementsFromEvidence, recordFileEvidence } from "../verification/evidence.js"
 import {
@@ -81,7 +82,7 @@ function mergeAuditEvaluation(latest: GoalState, evaluated: GoalState): GoalStat
   return {
     ...latest,
     requirements: evaluated.requirements,
-    evidence: [...latest.evidence, ...evaluated.evidence.filter((item) => !latestEvidenceIDs.has(item.id))].slice(-500),
+    evidence: retainEvidenceRecords(evaluated, [...latest.evidence, ...evaluated.evidence.filter((item) => !latestEvidenceIDs.has(item.id))]),
     progressRevision: Math.max(latest.progressRevision, evaluated.progressRevision),
     updatedAt: Date.now(),
   }

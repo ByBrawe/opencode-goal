@@ -74,7 +74,7 @@ export function completeGoal(goal: GoalState, summary: string, now = Date.now())
  *
  * A verifier/check result is only valid for the exact requirements, evidence,
  * progress, revision turn baseline and current Todo plan it was computed from.
- * Notes, timestamps and non-turn usage telemetry are intentionally excluded so
+ * Progress notes, goal timestamps and non-turn usage telemetry are intentionally excluded so
  * unrelated writers can still merge without forcing a verification replay.
  */
 export function completionSnapshotIdentity(goal: GoalState): string {
@@ -99,6 +99,8 @@ export function completionSnapshotIdentity(goal: GoalState): string {
       kind: item.kind,
       trust: item.trust,
       goalRevision: item.goalRevision,
+      // Evidence ordering uses createdAt to select the latest verification.
+      createdAt: item.createdAt,
       requirementIDs: item.requirementIDs,
       source: item.source ?? null,
       passed: item.passed ?? null,

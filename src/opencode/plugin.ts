@@ -13,6 +13,7 @@ import { collectMutationFingerprints } from "../runtime/mutation-progress.js"
 import { addProgressNote, closeObservedTurn, markHostProgress } from "../runtime/progress.js"
 import { normalizeNativeTodos, observeTodoPlan } from "../runtime/todo-plan.js"
 import { completeGoal, completionSnapshotIdentity } from "../verification/audit.js"
+import { retainEvidenceRecords } from "../verification/retention.js"
 import { fileRequirementOutcomes, verifyDeclaredFiles } from "../verification/contracts.js"
 import { proveRequirementsFromEvidence, recordFileEvidence } from "../verification/evidence.js"
 import { parseGoalCommand } from "./command.js"
@@ -20,6 +21,7 @@ import { completionNotificationReason, createGoalTransitionNotifier, notifyGoal 
 import { TurnOwnership, goalTurnOwner, sameGoalTurn } from "./ownership.js"
 import { compactionContext, continuationPrompt } from "./prompt.js"
 import { createSemanticVerifierRuntime, SemanticVerifierUnavailableError } from "./verifier.js"
+import { semanticFileSnapshotsCurrent } from "../verification/verifier-evidence.js"
 import { showGoalToast } from "./toast.js"
 
 const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch"])
@@ -140,7 +142,7 @@ export default async function OpenCodeGoalPlugin(input: any, options: OpenCodeGo
     return {
       ...latest,
       requirements: evaluated.requirements,
-      evidence: [...latest.evidence, ...evaluated.evidence.filter((item) => !latestEvidenceIDs.has(item.id))].slice(-500),
+      evidence: retainEvidenceRecords(evaluated, [...latest.evidence, ...evaluated.evidence.filter((item) => !latestEvidenceIDs.has(item.id))]),
       progressRevision: Math.max(latest.progressRevision, evaluated.progressRevision),
       updatedAt: Date.now(),
     }
@@ -720,7 +722,9 @@ export default async function OpenCodeGoalPlugin(input: any, options: OpenCodeGo
               if (latest.id !== snapshot.id || latest.revision !== snapshot.revision || latest.status !== "active") return null
               if (completionSnapshotIdentity(latest) !== verifiedIdentity) return null
               const refreshedFiles = await verifyDeclaredFiles(latest, directory)
-              if (fileRequirementOutcomes(refreshedFiles) !== fileRequirementOutcomes(evaluated)) return null
+              if (fileRequirementOutcomes(refreshedFiles) !== fileRequirementOutcomes(evaluated)
+                || !await semanticFileSnapshotsCurrent(directory, evaluated)) return null
+              if (currentSteeringEpoch(context.sessionID) !== startingSteeringEpoch || staleToolReason(context, latest)) return null
               const merged = settleCurrentProgress(mergeAuditEvaluation(latest, evaluated))
               completed = completeGoal(merged, args.summary)
               return completed.goal

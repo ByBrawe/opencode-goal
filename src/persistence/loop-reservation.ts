@@ -1,4 +1,5 @@
-import { lstat, readFile } from "node:fs/promises"
+import { lstat } from "node:fs/promises"
+import { MAX_LOOP_RESERVATION_BYTES, readBoundedStorageBytes } from "./bounded-read.js"
 import path from "node:path"
 import { GoalStoreConcurrencyError } from "./process-lock.js"
 
@@ -19,13 +20,12 @@ async function readLoopReservation(directory: string, sessionID: string): Promis
     for (const [index, part] of parts.entries()) {
       file = path.join(file, part)
       const stat = await lstat(file)
-      if (stat.isSymbolicLink() || (index < 2 ? !stat.isDirectory() : !stat.isFile() || stat.size > 8_000_000)) {
+      if (stat.isSymbolicLink() || (index < 2 ? !stat.isDirectory() : !stat.isFile() || stat.size > MAX_LOOP_RESERVATION_BYTES)) {
         return "Loop admission storage could not be verified."
       }
     }
-    const raw = await readFile(file,"utf8")
-    if (Buffer.byteLength(raw,"utf8") > 8_000_000) return "Loop admission storage could not be verified."
-    const value = record(JSON.parse(raw))
+    const raw = await readBoundedStorageBytes(file, MAX_LOOP_RESERVATION_BYTES)
+    const value = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)))
     if (!Array.isArray(value?.jobs)) return "Loop admission storage could not be verified."
     const ids = new Set<string>()
     let reserved = false

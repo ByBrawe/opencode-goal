@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
-import { lstatSync, readFileSync, realpathSync } from "node:fs"
+import { lstatSync, realpathSync } from "node:fs"
+import { MAX_GOAL_STORAGE_BYTES, readBoundedStorageBytesSync } from "../persistence/bounded-read.js"
 import path from "node:path"
 import { translateCoreText } from "../i18n.js"
 import { currentHostProgress, describeGoalHealth } from "../runtime/health.js"
@@ -16,7 +17,7 @@ function isWithin(base: string, candidate: string): boolean {
 type ReadResult = { state: "missing" } | { state: "invalid" } | { state: "valid"; value: unknown }
 
 // A dashboard is advisory. Avoid parsing unbounded persisted files.
-const MAX_PANEL_SHARD_BYTES = 16 * 1024 * 1024
+const MAX_PANEL_SHARD_BYTES = MAX_GOAL_STORAGE_BYTES
 
 function safeReadJson(root: string, file: string): ReadResult {
   try {
@@ -25,8 +26,11 @@ function safeReadJson(root: string, file: string): ReadResult {
     if (!isWithin(base, target)) return { state: "invalid" }
     const baseReal = realpathSync(base)
     const relative = path.relative(base, target)
-    let current = base
-    for (const part of relative.split(path.sep).filter(Boolean)) {
+    // Walk from the canonical root, including Windows short-name aliases.
+    // Each existing component is checked for junctions and symbolic links.
+    let current = baseReal
+    const parts = relative.split(path.sep).filter(Boolean)
+    for (const [index, part] of parts.entries()) {
       current = path.join(current, part)
       let stat
       try {
@@ -35,12 +39,9 @@ function safeReadJson(root: string, file: string): ReadResult {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" }
         return { state: "invalid" }
       }
-      if (stat.isSymbolicLink() || (current === target ? !stat.isFile() || stat.size > MAX_PANEL_SHARD_BYTES : !stat.isDirectory())) return { state: "invalid" }
-      const real = realpathSync(current)
-      if (!isWithin(baseReal, real)) return { state: "invalid" }
+      if (stat.isSymbolicLink() || (index === parts.length - 1 ? !stat.isFile() || stat.size > MAX_PANEL_SHARD_BYTES : !stat.isDirectory())) return { state: "invalid" }
     }
-    const raw = readFileSync(target)
-    if (raw.byteLength > MAX_PANEL_SHARD_BYTES) return { state: "invalid" }
+    const raw = readBoundedStorageBytesSync(current, MAX_PANEL_SHARD_BYTES)
     return { state: "valid", value: JSON.parse(new TextDecoder("utf-8",{fatal:true,ignoreBOM:false}).decode(raw)) }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" }

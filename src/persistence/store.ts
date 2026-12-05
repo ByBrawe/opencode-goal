@@ -6,6 +6,7 @@ import type { GoalRuntimeFingerprint, GoalState, GoalUnitRotation } from "../dom
 import { stampGoalRuntimeFingerprint } from "../runtime/fingerprint.js"
 import { acquireGoalStoreProcessLock, GoalStoreConcurrencyError } from "./process-lock.js"
 import { assertNoPersistedLoopAdmission } from "./loop-reservation.js"
+import { BoundedStorageReadError, MAX_GOAL_STORAGE_BYTES, readBoundedStorageBytes } from "./bounded-read.js"
 
 export { GoalStoreConcurrencyError }
 export type { GoalStoreConcurrencyKind } from "./process-lock.js"
@@ -343,9 +344,12 @@ export async function assertGoalStoragePathSafe(directory: string, target: strin
 /** Read a regular storage file with strict UTF-8. Malformed data must never
  * become an empty contract or silently acquire replacement characters. */
 export async function readGoalStorageText(file: string): Promise<string> {
-  const info=await fs.lstat(file)
-  if (!info.isFile() || info.isSymbolicLink()) throw new GoalStoreIntegrityError(file,"unsafe_path","storage record is not a regular file")
-  const raw=await fs.readFile(file)
+  let raw: Buffer
+  try { raw = await readBoundedStorageBytes(file, MAX_GOAL_STORAGE_BYTES) }
+  catch (error) {
+    if (error instanceof BoundedStorageReadError) throw new GoalStoreIntegrityError(file, error.kind, error.message)
+    throw error
+  }
   try { return new TextDecoder("utf-8",{fatal:true,ignoreBOM:false}).decode(raw) }
   catch { throw new GoalStoreIntegrityError(file,"invalid_json","storage record is not valid UTF-8") }
 }
@@ -379,6 +383,9 @@ export async function writeGoalStorageAtomic(directory: string, target: string, 
   await fs.mkdir(parent,{recursive:true})
   await assertGoalStoragePathSafe(directory,target)
   const payload = JSON.stringify(value,null,2) + "\n"
+  if (Buffer.byteLength(payload, "utf8") > MAX_GOAL_STORAGE_BYTES) {
+    throw new GoalStoreIntegrityError(target, "invalid_state", "refused to publish a storage record larger than 16 MiB")
+  }
   const temp = `${target}.${process.pid}.${randomUUID()}.tmp`
   await assertGoalStoragePathSafe(directory,temp)
   let created = false

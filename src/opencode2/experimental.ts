@@ -174,12 +174,12 @@ function firstString(...values: unknown[]): string | undefined {
 
 // Native hosts may return a rejection envelope instead of throwing. An ID
 // included in such an envelope is not evidence of a successful admission.
-function assertGoalPromptAccepted(response: unknown): void {
+function assertGoalPromptAccepted(response: unknown, operation = "prompt"): void {
   const outer = record(response)
   const inner = record(outer?.data)
   if (response === false || outer?.accepted === false || outer?.error ||
       outer?.data === false || inner?.accepted === false || inner?.error) {
-    throw new Error("Native Goal prompt was rejected or not confirmed; inspect the session before retrying.")
+    throw new Error(`Native Goal ${operation} was rejected or not confirmed; inspect the session before retrying.`)
   }
 }
 
@@ -774,12 +774,20 @@ async function interruptBeforeDirectMutation(
   ctx: OpenCode2ExperimentalContext,
   sessionID: string,
   action: ReturnType<typeof parseGoalCommand>["action"],
+  runtime: OpenCode2DirectLifecycleRuntime,
 ): Promise<void> {
   if (!["edit", "pause", "clear"].includes(action)) return
   if (typeof ctx.session.interrupt !== "function") {
     throw new Error(`OpenCode Goals V2 direct lifecycle requires session.interrupt() before /goalx ${action} can run.`)
   }
-  await ctx.session.interrupt({ sessionID })
+  // A rejection envelope is not an acknowledged interruption. Bound the
+  // host wait and leave persisted state untouched if the outcome is uncertain.
+  const response = await withinGoalHostWait("session interruption", () => {
+    requireLifecycleAuthority(runtime)
+    return ctx.session.interrupt!({ sessionID })
+  }, 15000)
+  assertGoalPromptAccepted(response, "session interruption")
+  requireLifecycleAuthority(runtime)
 }
 
 async function promptDirectReadOnly(
@@ -790,7 +798,7 @@ async function promptDirectReadOnly(
   if (typeof ctx.session.prompt !== "function") {
     throw new Error("OpenCode Goals V2 direct lifecycle requires session.prompt().")
   }
-  await ctx.session.prompt({
+  const response = await ctx.session.prompt({
     ...input.prompt,
     sessionID: input.sessionID,
     text,
@@ -798,6 +806,7 @@ async function promptDirectReadOnly(
     delivery: input.delivery ?? "steer",
     resume: true,
   })
+  assertGoalPromptAccepted(response, "read-only report")
 }
 
 function readOnlyCommandPrompt(kind: "status" | "contract", text: string): string {
@@ -1079,7 +1088,7 @@ export async function executeOpenCode2DirectGoalCommand(
   }
 
   if (OPENCODE2_EXTRA_MUTATION_ACTIONS.has(parsed.action)) {
-    await interruptBeforeDirectMutation(ctx, input.sessionID, parsed.action)
+    await interruptBeforeDirectMutation(ctx, input.sessionID, parsed.action, runtime)
     // The preceding host calls can race with a location move or peer admission.
     const latest = await loadDirectGoal(ctx, input.sessionID, directory)
     const expectedGoal: ExpectedGoalIdentity = goal ? { id: goal.id, revision: goal.revision, status: goal.status } : null
@@ -1093,19 +1102,27 @@ export async function executeOpenCode2DirectGoalCommand(
       throw new Error(`OpenCode Goals V2 direct admin command did not handle /goalx ${parsed.action}. No Goal state was changed.`)
     }
     if (applied.ok === false) throw new Error(applied.message)
-    if (!runtime.authorityLost) await options.onAdminMutation?.(input.sessionID, parsed, applied)
+    let message = applied.message
+    // The administrative write has already committed. A failed follow-up
+    // must not invite the user to repeat a successful queue/history mutation.
+    if (runtime.authorityLost) {
+      if (applied.kickoff) message += "\nGoal saved, but continuation authority was lost. Reload and inspect /goalx status before resuming."
+    } else {
+      try { await options.onAdminMutation?.(input.sessionID, parsed, applied) }
+      catch { message += "\nThe administrative change was saved; its follow-up could not be confirmed. Inspect /goalx status before retrying." }
+    }
     // Queue/budget/history maintenance must not steer an ongoing Goal, and a
     // just-activated Goal already has its own continuation. Do not enqueue
     // a presentation prompt that can supersede its last-user-message owner.
     // Idle, inactive sessions keep the historical chat acknowledgement.
-    if (typeof ctx.session.prompt === "function" && !applied.kickoff
+    if (!runtime.authorityLost && typeof ctx.session.prompt === "function" && !applied.kickoff
       && applied.goal?.status !== "active"
       && !runtime.activeExecutionGenerationBySession.has(input.sessionID)) {
       try {
         await promptDirectReadOnly(
           ctx,
           input,
-          `${applied.message}\n\nThis Goal administration mutation was applied directly by the host-native /goalx command. Respond with this result only; do not perform project work or mutate Goal state.`,
+          `${message}\n\nThis Goal administration mutation was applied directly by the host-native /goalx command. Respond with this result only; do not perform project work or mutate Goal state.`,
         )
       } catch {
         // The admin mutation is already durably committed. A presentation-only
@@ -1117,12 +1134,12 @@ export async function executeOpenCode2DirectGoalCommand(
       action: parsed.action,
       goal: applied.goal,
       dispatched: false,
-      message: applied.message,
+      message,
     }
   }
 
   const expectedGoal: ExpectedGoalIdentity = goal ? { id: goal.id, revision: goal.revision, status: goal.status } : null
-  await interruptBeforeDirectMutation(ctx, input.sessionID, parsed.action)
+  await interruptBeforeDirectMutation(ctx, input.sessionID, parsed.action, runtime)
   const current = await loadDirectGoal(ctx, input.sessionID, directory)
   if (!matchesGoalIdentity(current, expectedGoal)) {
     throw new Error("Goal changed during command preparation; reissue the command.")
@@ -1189,7 +1206,7 @@ export async function executeOpenCode2DirectGoalCommand(
     const resumedMessageID = goalPromptMessageID(resumed)
     if (resumedMessageID && resumedMessageID !== messageID) {
       revokeCapability(runtime, capability)
-      throw new Error("OpenCode Goals V2 direct lifecycle resumed with a different host user-message ID; no Goal state was changed.")
+      throw new Error("OpenCode Goals V2 direct lifecycle returned a different host user-message ID; execution outcome is uncertain. Inspect the session and /goalx status before retrying.")
     }
   } catch (error) {
     revokeCapability(runtime, capability)
@@ -1815,7 +1832,7 @@ export const OpenCode2GoalsExperimental = {
             const companion = await companionReservation(ctx, directory, sessionID)
             if (superseded()) return
             const currentDirectory = await resolveSessionDirectory(ctx, sessionID)
-            if (currentDirectory !== directory || superseded()) return
+            if (path.relative(directory, currentDirectory) !== "" || superseded()) return
             const latest = await store.load(sessionID)
             if (superseded() || !latest || latest.id !== goal.id || latest.revision !== goal.revision || latest.status !== "active") return
             if (isReadOnlyAgent(latest.execution?.agent) || budgetLimitHits(latest.usage, latest.budget).length > 0

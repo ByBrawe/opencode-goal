@@ -1,6 +1,8 @@
 import { promises as fs } from "node:fs"
 import path from "node:path"
 import type { GoalState } from "../domain/types.js"
+import { GoalStoreConcurrencyError, inspectGoalStoreProcessLock } from "./process-lock.js"
+import { persistedLoopReservation } from "./loop-reservation.js"
 import {
   GoalSequenceIntegrityError,
   GoalSequenceStore,
@@ -8,10 +10,10 @@ import {
 } from "./sequence-store.js"
 import { assertGoalStoragePathSafe, GoalStore, GoalStoreIntegrityError, type GoalStoreIntegrityKind } from "./store.js"
 
-export type GoalStorageDiagnosticKind = GoalStoreIntegrityKind | GoalSequenceIntegrityKind | "lock_held" | "lock_corrupt"
+export type GoalStorageDiagnosticKind = GoalStoreIntegrityKind | GoalSequenceIntegrityKind | "lock_held" | "lock_corrupt" | "lock_unavailable" | "companion_blocked"
 
 export interface GoalStorageDiagnosticIssue {
-  scope: "live" | "archive" | "queue" | "lease"
+  scope: "live" | "archive" | "queue" | "lease" | "companion"
   kind: GoalStorageDiagnosticKind
   file: string
   detail: string
@@ -29,15 +31,8 @@ export interface GoalStorageDiagnosticReport {
     | { state: "free" }
     | { state: "held"; pid: number; acquiredAt: number; issue: GoalStorageDiagnosticIssue }
     | { state: "invalid"; issue: GoalStorageDiagnosticIssue }
+  loopReservation?: {state:"clear" | "blocked";detail?:string}
   issues: GoalStorageDiagnosticIssue[]
-}
-
-interface StoredLeaseOwner {
-  schemaVersion: 1
-  pid: number
-  token: string
-  acquiredAt: number
-  candidateName: string
 }
 
 function relativeFile(directory: string, file: string): string {
@@ -61,21 +56,6 @@ function diagnosticIssue(
   }
 }
 
-function validLeaseOwner(value: unknown): value is StoredLeaseOwner {
-  if (!value || typeof value !== "object") return false
-  const owner = value as Partial<StoredLeaseOwner>
-  return owner.schemaVersion === 1
-    && Number.isInteger(owner.pid)
-    && Number(owner.pid) > 0
-    && typeof owner.token === "string"
-    && owner.token.length > 0
-    && typeof owner.acquiredAt === "number"
-    && Number.isFinite(owner.acquiredAt)
-    && typeof owner.candidateName === "string"
-    && /^\.[a-z-]+-\d+-[0-9a-f-]+\.json$/i.test(owner.candidateName)
-    && path.basename(owner.candidateName) === owner.candidateName
-}
-
 async function fileExistsSafe(directory: string, file: string): Promise<boolean> {
   await assertGoalStoragePathSafe(directory, file)
   try {
@@ -93,56 +73,26 @@ async function diagnoseSessionLease(
   sessionID: string,
 ): Promise<GoalStorageDiagnosticReport["lease"]> {
   const file = store.lockFileFor(sessionID)
-  await assertGoalStoragePathSafe(directory, path.dirname(file))
-
-  let stat
+  let timer: ReturnType<typeof setTimeout> | undefined
   try {
-    stat = await fs.lstat(file)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "free" }
-    throw error
-  }
-
-  if (stat.isSymbolicLink()) await assertGoalStoragePathSafe(directory, file)
-
-  let raw: string
-  try {
-    raw = await fs.readFile(file, "utf8")
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "free" }
-    throw error
-  }
-
-  let owner: unknown
-  try {
-    owner = JSON.parse(raw)
-  } catch {
-    const issue: GoalStorageDiagnosticIssue = {
-      scope: "lease",
-      kind: "lock_corrupt",
-      file: relativeFile(directory, file),
-      detail: "lock owner metadata is not valid JSON",
+    const owner=await Promise.race([
+      inspectGoalStoreProcessLock({lockFile:file,assertSafe:target=>assertGoalStoragePathSafe(directory,target)}),
+      new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error("Lease observation timed out")),3000)}),
+    ])
+    if (!owner) return {state:"free"}
+    const issue:GoalStorageDiagnosticIssue={
+      scope:"lease",kind:"lock_held",file:relativeFile(directory,file),
+      detail:`Shared Goal/Loop session lease records pid ${owner.pid} since ${new Date(owner.acquiredAt).toISOString()}; owner liveness was not established. Other sessions use independent leases.`,
     }
-    return { state: "invalid", issue }
-  }
-
-  if (!validLeaseOwner(owner)) {
-    const issue: GoalStorageDiagnosticIssue = {
-      scope: "lease",
-      kind: "lock_corrupt",
-      file: relativeFile(directory, file),
-      detail: "lock owner metadata is invalid",
-    }
-    return { state: "invalid", issue }
-  }
-
-  const issue: GoalStorageDiagnosticIssue = {
-    scope: "lease",
-    kind: "lock_held",
-    file: relativeFile(directory, file),
-    detail: `this Goal session lease is held by pid ${owner.pid} since ${new Date(owner.acquiredAt).toISOString()}; separate OpenCode sessions in the same project directory use independent leases`,
-  }
-  return { state: "held", pid: owner.pid, acquiredAt: owner.acquiredAt, issue }
+    return {state:"held",pid:owner.pid,acquiredAt:owner.acquiredAt,issue}
+  } catch(error) {
+    if (error instanceof GoalStoreIntegrityError) throw error
+    const corrupt=error instanceof GoalStoreConcurrencyError && error.kind==="lock_corrupt"
+    return {state:"invalid",issue:{
+      scope:"lease",kind:corrupt?"lock_corrupt":"lock_unavailable",file:relativeFile(directory,file),
+      detail:corrupt?"Shared lease metadata is invalid; no lock was removed.":"Shared lease could not be observed safely; retry the diagnostic. No lock was removed.",
+    }}
+  } finally { if(timer!==undefined) clearTimeout(timer) }
 }
 
 export async function diagnoseGoalStorage(directory: string, sessionID: string): Promise<GoalStorageDiagnosticReport> {
@@ -199,7 +149,14 @@ export async function diagnoseGoalStorage(directory: string, sessionID: string):
   }
   if (lease.state === "held" || (lease.state === "invalid" && !issues.includes(lease.issue))) issues.push(lease.issue)
 
-  return { sessionID, live, archives, queue, lease, issues }
+  const peerReason=await persistedLoopReservation(directory,sessionID)
+  const loopReservation: NonNullable<GoalStorageDiagnosticReport["loopReservation"]> = peerReason
+    ? {state:"blocked",detail:peerReason} : {state:"clear"}
+  if (peerReason) issues.push({
+    scope:"companion",kind:"companion_blocked",file:".opencode/opencode-loop",
+    detail:peerReason+" No companion files were modified.",
+  })
+  return { sessionID, live, archives, queue, lease, loopReservation, issues }
 }
 
 export async function scanRecoverableGoalStates(directory: string): Promise<GoalState[]> {

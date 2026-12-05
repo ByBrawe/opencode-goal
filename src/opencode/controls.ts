@@ -126,10 +126,14 @@ export function formatGoalDoctor(report: GoalStorageDiagnosticReport): string {
     : report.queue.state === "valid"
       ? `valid (${report.queue.count} pending; generation ${report.queue.generation})`
       : `INVALID (${report.queue.issue.kind})`
+  const lease = report.lease.state === "free" ? "not observed"
+    : report.lease.state === "held" ? `recorded owner PID ${report.lease.pid} (liveness unverified)` : "unavailable or invalid"
+  const companion = report.loopReservation?.state === "clear" ? "no durable reservation observed"
+    : report.loopReservation?.state === "blocked" ? "blocked or unavailable" : "not checked"
   const issues = report.issues.length
     ? `\nIssues:\n${report.issues.map(diagnosticIssueLine).join("\n")}`
     : ""
-  return `Goal storage doctor: ${report.issues.length ? "ISSUES FOUND" : "OK"}\nLive snapshot: ${live}\nArchive storage: ${archives}\nQueue storage: ${queue}${issues}\nNo files were modified.`
+  return `Goal storage doctor: ${report.issues.length ? "ISSUES FOUND" : "OK"}\nLive snapshot: ${live}\nArchive storage: ${archives}\nQueue storage: ${queue}\nShared session lease: ${lease}\nLoop storage: ${companion}${issues}\nRead-only snapshot; live execution and native Goal ownership are not verified.\nNo files were modified.`
 }
 
 export function formatRestoreResult(result: GoalRestoreResult, selector: string): string {

@@ -72,7 +72,7 @@ function validOwner(value: unknown): value is LockOwner {
     && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(owner.token)
     && typeof owner.acquiredAt === "number"
     && Number.isFinite(owner.acquiredAt)
-    && owner.acquiredAt > 0
+    && owner.acquiredAt > 0 && owner.acquiredAt <= 8.64e15
     && typeof owner.candidateName === "string"
     && (owner.candidateName === `.lock-owner-${owner.pid}-${owner.token}.json`
       || owner.candidateName === `.cleanup-owner-${owner.pid}-${owner.token}.json`)
@@ -113,7 +113,14 @@ async function readOwner(file: string): Promise<LockOwner | null> {
   if (raw.length === 0) {
     for (let attempt = 0; attempt < 8 && raw.length === 0; attempt += 1) {
       await sleep(10 * (attempt + 1))
-      try { raw = await fs.readFile(file, "utf8") }
+      try {
+        const stat=await fs.lstat(file)
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size>4096) {
+          throw new GoalStoreConcurrencyError("lock_corrupt", `unexpected lock file type or size at ${file}`, file)
+        }
+        raw=await fs.readFile(file,"utf8")
+        if (Buffer.byteLength(raw,"utf8")>4096) throw new GoalStoreConcurrencyError("lock_corrupt", `oversized lock owner at ${file}`, file)
+      }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return null
         throw error
@@ -131,6 +138,14 @@ async function readOwner(file: string): Promise<LockOwner | null> {
     throw new GoalStoreConcurrencyError("lock_corrupt", `lock owner metadata is invalid at ${file}`, file)
   }
   return value
+}
+
+/** Read-only snapshot of the canonical lease, using the writer's owner
+ * schema and safety checks. The observation grants no mutation authority. */
+export async function inspectGoalStoreProcessLock(input: Pick<GoalStoreProcessLockInput, "lockFile" | "assertSafe">): Promise<{pid:number; acquiredAt:number} | null> {
+  await assertSafeLockFile(input.lockFile,input.assertSafe)
+  const owner=await readOwner(input.lockFile)
+  return owner ? {pid:owner.pid,acquiredAt:owner.acquiredAt} : null
 }
 
 function pidAlive(pid: number): boolean {

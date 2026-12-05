@@ -54,7 +54,7 @@ export function describeGoalHealth(goal: HealthInput, now = Date.now()): {status
     if (typeof retry === "number" && Number.isFinite(retry) && retry > now && retry <= 8.64e15) {
       return {status:"waiting",detail:"Recorded retry window: " + new Date(retry).toISOString() + ". Not proof that a live timer exists."}
     }
-    if (typeof retry === "number" && Number.isFinite(retry) && retry > 0 && now - retry < RETRY_OVERDUE_MS) {
+    if (typeof retry === "number" && Number.isFinite(retry) && retry > 0 && retry <= now && retry <= 8.64e15 && now - retry < RETRY_OVERDUE_MS) {
       return {status:"waiting",detail:"Recorded retry is due. Check the session if recovery does not proceed."}
     }
     return {status:"review",detail:"Recovery has no confirmed future retry window. Inspect the native session and provider before resuming."}

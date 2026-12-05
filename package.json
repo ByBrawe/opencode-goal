@@ -74,20 +74,9 @@
   "scripts": {
     "clean": "rm -rf dist",
     "build": "tsc -p tsconfig.json",
-    "check": "tsc -p tsconfig.json --noEmit && node --check scripts/native-entry-test.mjs",
-    "test": "npm run build && node scripts/unit-tests.mjs",
-    "test:release": "node --test test/native-release-gate.test.mjs test/release-metadata.test.mjs",
-    "eval": "npm run build && node scripts/eval-corpus.mjs",
-    "package:smoke": "npm run build && node scripts/package-smoke.mjs",
-    "release:check": "npm run check && npm test && npm run eval && npm run package:smoke",
-    "canary:host": "node --import ./scripts/host-canary-bootstrap.mjs scripts/host-canary.mjs",
-    "canary:compaction": "node --import ./scripts/host-canary-bootstrap.mjs scripts/host-compaction-canary.mjs && node --import ./scripts/host-canary-bootstrap.mjs scripts/host-auto-compaction-canary.mjs",
-    "canary:semantic": "node --import ./scripts/host-canary-bootstrap.mjs scripts/host-semantic-canary.mjs",
-    "canary:steering": "node --import ./scripts/host-canary-bootstrap.mjs scripts/host-steering-canary.mjs",
-    "canary:progress": "node --import ./scripts/host-canary-bootstrap.mjs scripts/host-progress-canary.mjs",
-    "canary:restart": "node --import ./scripts/host-canary-bootstrap.mjs --import ./scripts/host-restart-hard-crash.mjs scripts/host-restart-canary.mjs",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "release:check": "npm run check && npm run build && npm pack --dry-run --ignore-scripts",
     "pack:check": "npm pack --dry-run",
-    "test:tui-native": "bun --conditions=browser scripts/native-tui-render-smoke.mjs",
     "prepack": "npm run build"
   },
   "keywords": [

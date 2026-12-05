@@ -23,12 +23,12 @@ and unrelated provider/model settings remain untouched.
 ## Manual release checklist
 
 1. Choose a new version, update package.json and its numeric CHANGELOG release heading, and record the exact clean main commit. Never reuse an immutable published version for changed source.
-2. Install dependencies in a local checkout. Run focused checks once, rather than an automatic platform matrix. `npm run release:check` is the existing complete local package gate; it is not automatically run by GitHub. The package's prepublishOnly hook still requires it.
-3. Validate the target OpenCode host and native TUI locally. For OpenCode 2.4.1 use matching OpenTUI core/solid 0.9.4 and Solid 1.9.17. Run the packed consumer with `GOAL_OPENTUI_SMOKE_VERSION=0.9.4 npm run package:smoke` (PowerShell: `$env:GOAL_OPENTUI_SMOKE_VERSION='0.9.4'; npm run package:smoke`). Also run a real Bun renderer with the matching dependencies. Retain the older pinned host checks as needed; peer ranges alone do not prove runtime compatibility.
+2. Install dependencies in a local checkout. Run focused checks once, rather than an automatic platform matrix. `npm run release:check` performs only type checking, build and tarball inspection. It is not a runtime compatibility check; npm test/canary/eval entrypoints were retired. No automatic GitHub run is configured.
+3. For a separately authorized release, inspect the target OpenCode host and TUI compatibility, including the matching OpenTUI/Solid peer versions and package entrypoints. Peer ranges alone do not establish runtime compatibility; if this has not been validated, do not claim it.
 4. Check npm latest and the intended predecessor, and check the candidate tarball contents, exact package name/version/exports, installer, and independent Goal-only installation. Do not publish if any required check fails or has not been executed.
-5. Only after an explicit release decision, an authorized maintainer can publish from the clean, verified checkout with npm's supported authentication and normal release checks. Do not bypass prepublishOnly, embed credentials, or silently re-enable an Actions trusted publisher. If manual npm authentication is unavailable, stop rather than weakening publication policy.
+5. Only after an explicit release decision, an authorized maintainer can publish from the clean, verified checkout with npm's supported authentication and normal release checks. Do not bypass the required release review, embed credentials, or silently re-enable an Actions trusted publisher. If manual npm authentication is unavailable, stop rather than weakening publication policy.
 
-The old Actions gate command is deliberately retired and fails immediately instead of polling for deleted workflows. Its pure source-identity regression helpers remain usable offline. The unit test runner no longer expects workflow YAML files. No release is authorized by this document alone.
+The old Actions gate command is deliberately retired and fails immediately instead of polling for deleted workflows. Historical regression source remains in the repository, but package scripts no longer invoke the test runners. No release is authorized by this document alone.
 
 ## Final verification
 

@@ -140,19 +140,21 @@ export function installGoalInfrastructureRecovery(
     for (const args of [{ query: { directory: input.directory } }, {}]) {
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
-        const raw = await Promise.race([
+        const raw: unknown = await Promise.race([
           Promise.resolve().then(() => status.call(input.client.session, args)),
           new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error("Goal host status timed out")),5000)}),
         ])
-        if (raw?.error || raw?.data?.error || raw===false || raw?.data===false) continue
-        const data = raw && typeof raw === "object" && "data" in raw ? raw.data : raw
-        if (!data || typeof data !== "object" || Array.isArray(data)) continue
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue
+        const envelope=raw as Record<string,unknown>
+        if (envelope.error) continue
+        const data=Object.hasOwn(envelope,"data")?envelope.data:envelope
+        if (!data || typeof data !== "object" || Array.isArray(data) || ("error" in data && data.error)) continue
         const entry = (data as Record<string, any>)[sessionID]
         // V1 omits idle sessions from its status map. A malformed present
         // status is unknown, not evidence of an idle boundary.
         if (!Object.hasOwn(data,sessionID)) return "idle"
         const type = entry && typeof entry === "object" ? entry.type : undefined
-        if (["idle","busy","retry"].includes(type)) return type
+        if (type==="idle"||type==="busy"||type==="retry") return type
       } catch {
         // Unknown never authorizes dispatch.
       } finally { if (timer!==undefined) clearTimeout(timer) }

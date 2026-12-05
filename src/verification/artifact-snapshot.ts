@@ -54,6 +54,7 @@ export async function readArtifactSnapshot(root: string, candidate: string): Pro
   }
   const before = await observe()
   const target = before[before.length-1]
+  if (!target) throw new ArtifactSnapshotError("artifact observation is empty")
   const flags = constants.O_RDONLY | (process.platform==="win32" ? 0 : (constants.O_NONBLOCK || 0) | (constants.O_NOFOLLOW || 0))
   const handle = await fs.open(target.file,flags)
   try {
@@ -72,8 +73,11 @@ export async function readArtifactSnapshot(root: string, candidate: string): Pro
     }
     if(path.relative(realRoot,await fs.realpath(base))!=="")throw new ArtifactSnapshotError("artifact workspace changed")
     const after=await observe()
-    if(before.some((entry,index)=>!sameIdentity(entry.info,after[index].info)) ||
-       !sameFile(target.info,after[after.length-1].info))throw new ArtifactSnapshotError("artifact path changed during verification")
+    const finalTarget=after[after.length-1]
+    if(!finalTarget||before.length!==after.length||before.some((entry,index)=>{
+      const observed=after[index]
+      return !observed||!sameIdentity(entry.info,observed.info)
+    })||!sameFile(target.info,finalTarget.info))throw new ArtifactSnapshotError("artifact path changed during verification")
     const bytes=Buffer.concat(chunks,offset)
     return {bytes,sha256:createHash("sha256").update(bytes).digest("hex")}
   } finally { await handle.close() }

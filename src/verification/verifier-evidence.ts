@@ -133,7 +133,7 @@ function resolveInside(root: string, candidate: string): string {
   const resolved = path.resolve(base, candidate)
   const relative = path.relative(base, resolved)
   if (!relative || relative === ".") throw new Error("verifier evidence must reference a file inside the project root")
-  if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("verifier evidence path escapes the project root")
+  if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) throw new Error("verifier evidence path escapes the project root")
   return resolved
 }
 
@@ -163,18 +163,19 @@ function droppedRootQualifiedRelative(root: string, candidate: string): string |
   if (!rootWithoutAnchor || normalizedCandidate === rootWithoutAnchor) return undefined
   if (!normalizedCandidate.startsWith(rootWithoutAnchor + path.sep)) return undefined
   const relative = path.relative(rootWithoutAnchor, normalizedCandidate)
-  if (!relative || relative === "." || relative.startsWith("..") || path.isAbsolute(relative)) return undefined
+  if (!relative || relative === "." || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) return undefined
   return relative
 }
 
 function matchEvidenceQuote(content: string, candidates: string[]): string | undefined {
-  const exact = candidates.find((candidate) => content.includes(candidate))
-  if (exact) return exact
-  const normalizedContent = content.replace(/\s+/g, " ").trim()
-  return candidates.find((candidate) => {
-    const normalizedCandidate = candidate.replace(/\s+/g, " ").trim()
-    return normalizedCandidate.length > 0 && normalizedContent.includes(normalizedCandidate)
-  })
+  // Store only a literal excerpt from the named file. Handle CRLF as an
+  // alternate literal spelling, not arbitrary whitespace normalization.
+  for (const candidate of candidates) {
+    for (const literal of [candidate,candidate.replace(/\r?\n/g,"\r\n"),candidate.replace(/\r\n/g,"\n")]) {
+      if(content.includes(literal))return literal
+    }
+  }
+  return undefined
 }
 
 export async function corroborateSemanticVerifierEvidence(
@@ -187,6 +188,7 @@ export async function corroborateSemanticVerifierEvidence(
   let cachedBytes=0
   const maximumCachedBytes=64*1024*1024
   const hostEvidenceByID = new Map(hostEvidenceRecords.map((item) => [item.id, item]))
+  if(hostEvidenceByID.size!==hostEvidenceRecords.length)throw new Error("ambiguous host evidence IDs")
   const readCurrentFile = async (absolute: string) => {
     let cached = cache.get(absolute)
     if (!cached) {
@@ -198,35 +200,10 @@ export async function corroborateSemanticVerifierEvidence(
     }
     return cached
   }
-  const recoverHostFileEvidence = async (requestedQuote: string, expectedAbsolute?: string): Promise<EvidenceRecord | undefined> => {
-    const quoteCandidates = evidenceQuoteCandidates(requestedQuote)
-    const matches: EvidenceRecord[] = []
-    for (const item of hostEvidenceRecords) {
-      if (item.goalRevision !== goal.revision || item.trust !== "host" || item.passed !== true || item.kind !== "file" || !item.source) continue
-      const contains = typeof item.metadata?.contains === "string" ? item.metadata.contains.trim() : ""
-      const expectedSha = typeof item.metadata?.sha256 === "string" ? item.metadata.sha256.trim() : ""
-      if (!contains || !expectedSha) continue
-      if (!quoteCandidates.some((candidate) => candidate.includes(contains) || contains.includes(candidate))) continue
-      let absolute: string
-      try {
-        absolute = resolveInside(root, item.source)
-      } catch {
-        continue
-      }
-      if (expectedAbsolute && absolute !== expectedAbsolute) continue
-      let current: { content: string; sha256: string }
-      try {
-        current = await readCurrentFile(absolute)
-      } catch {
-        continue
-      }
-      if (current.sha256 !== expectedSha || !current.content.includes(contains)) continue
-      matches.push(item)
-    }
-    return matches.length === 1 ? matches[0] : undefined
-  }
   const output: SemanticRequirementResult[] = []
   for (const result of results) {
+    const requirement=goal.requirements.find(item=>item.required&&item.verification==="semantic"&&item.id===result.requirementID)
+    if(!requirement)throw new Error("verifier returned an unknown semantic requirement")
     const evidence: SemanticEvidenceRef[] = []
     const hostEvidenceIDs = new Set(result.hostEvidenceIDs.map((item) => item.trim()).filter(Boolean))
     for (const item of result.evidence) {
@@ -234,18 +211,8 @@ export async function corroborateSemanticVerifierEvidence(
       const requestedQuote = item.quote.trim()
       if (!relativePath || !requestedQuote) throw new Error("verifier evidence requires a non-empty path and exact quote")
       if (relativePath.length > 500 || requestedQuote.length > 1200) throw new Error("verifier evidence reference is too large")
-      let absolute: string
-      try {
-        absolute = resolveInside(root, relativePath)
-      } catch (error) {
-        const recovered = await recoverHostFileEvidence(requestedQuote)
-        if (recovered) {
-          hostEvidenceIDs.add(recovered.id)
-          continue
-        }
-        throw error
-      }
-      let evidencePath = relativePath
+      // A nonexistent/outside path is not evidence for a different artifact.
+      let absolute = resolveInside(root, relativePath)
       let cached: { content: string; sha256: string }
       try {
         cached = await readCurrentFile(absolute)
@@ -254,20 +221,12 @@ export async function corroborateSemanticVerifierEvidence(
         const recoveredRelative = code === "ENOENT" ? droppedRootQualifiedRelative(root, relativePath) : undefined
         if (!recoveredRelative) throw error
         absolute = resolveInside(root, recoveredRelative)
-        evidencePath = recoveredRelative
         cached = await readCurrentFile(absolute)
       }
       const quoteCandidates = evidenceQuoteCandidates(requestedQuote)
       const quote = matchEvidenceQuote(cached.content, quoteCandidates)
-      if (!quote) {
-        const recovered = await recoverHostFileEvidence(requestedQuote, absolute)
-        if (recovered) {
-          hostEvidenceIDs.add(recovered.id)
-          continue
-        }
-        throw new Error(`verifier evidence quote was not found in ${relativePath}`)
-      }
-      evidence.push({ path: evidencePath, quote, sha256: cached.sha256 })
+      if (!quote) throw new Error(`verifier evidence quote was not found in ${relativePath}`)
+      evidence.push({ path: path.relative(path.resolve(root),absolute), quote, sha256: cached.sha256 })
     }
     const normalizedHostEvidenceIDs = [...hostEvidenceIDs]
     const hostFileSnapshots: SemanticFileSnapshot[] = []
@@ -280,7 +239,7 @@ export async function corroborateSemanticVerifierEvidence(
       // Missing-path evidence is a snapshot fact. If the file is recreated
       // during verification, no earlier absence observation can authorize done.
       if (hostEvidence.metadata?.absent === true) {
-        if (hostEvidence.kind !== "file" || !hostEvidence.source || !await hostVerifiedAbsence(root, hostEvidence.source)) {
+        if (!hostEvidence.requirementIDs.includes(requirement.id) || hostEvidence.kind !== "file" || !hostEvidence.source || !await hostVerifiedAbsence(root, hostEvidence.source)) {
           throw new Error("host-verified deletion target is no longer absent: " + (hostEvidence.source || id))
         }
         hostFileSnapshots.push({ path: hostEvidence.source, absent: true })

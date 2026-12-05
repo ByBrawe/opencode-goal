@@ -20,8 +20,8 @@ function requirementProof(goal: GoalState, requirement: GoalRequirement): Eviden
     .filter((item) => {
       if (item.goalRevision !== goal.revision || item.passed !== true || item.trust === "agent" ||
           item.kind === "agent_note" || !item.requirementIDs.includes(requirement.id)) return false
-      if (requirement.verification === "command") return item.trust === "host" && item.kind === "command" && item.source === requirement.command
-      if (requirement.verification === "file") return item.trust === "host" && item.kind === "file" && item.source === requirement.file
+      if (requirement.verification === "command") return item.trust === "host" && item.kind === "command" && item.source === requirement.command && item.metadata?.exitCode === 0 && validDigest(item.metadata?.outputSha256)
+      if (requirement.verification === "file") return item.trust === "host" && item.kind === "file" && item.source === requirement.file && item.metadata?.exists === true && item.metadata?.regularFile === true && validDigest(item.metadata?.sha256) && (requirement.contains === undefined || item.metadata?.contains === requirement.contains)
       return item.trust === "verifier" || item.trust === "user"
     })
 }

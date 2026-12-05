@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process"
 import { parseJsonc } from "./install-jsonc.js"
-import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { readInstallerConfig, readOptionalInstallerConfig, assertInstallerConfigUnchanged, writeInstallerConfig, type InstallerConfigSnapshot } from "./installer-config-io.js"
 import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import process from "node:process"
@@ -40,7 +41,7 @@ async function installTargetMajor(existing: string[]): Promise<1 | 2> {
   let legacy = false
   let native = false
   for (const name of existing) {
-    const config = parseJsonc(await readFile(join(configDir, name), "utf8"))
+    const config = parseJsonc((await readInstallerConfig(join(configDir, name))).source)
     for (const key of ["plugin", "plugins"] as const) {
       if (!Object.prototype.hasOwnProperty.call(config, key)) continue
       if (!Array.isArray(config[key])) throw new Error(`Invalid '${key}' array in ${name}; no configuration was changed.`)
@@ -75,37 +76,7 @@ function runLegacy(targetConfigDir: string, args = installerArgs, inherit = true
 }
 
 async function fileExists(target: string): Promise<boolean> {
-  try {
-    await readFile(target)
-    return true
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return false
-    throw error
-  }
-}
-
-async function writeAtomic(target: string, content: string): Promise<void> {
-  const temporary = `${target}.opencode-goal-${process.pid}-${Date.now()}.tmp`
-  await writeFile(temporary, content, "utf8")
-  try {
-    await rename(temporary, target)
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code
-    if (code !== "EPERM" && code !== "EACCES" && code !== "EXDEV") {
-      await rm(temporary, { force: true })
-      throw error
-    }
-    await copyFile(temporary, target)
-    await rm(temporary, { force: true })
-  }
-}
-
-async function assertManagedCommandWritable(): Promise<void> {
-  if (nativeGoalCommandMode) return
-  if (!(await fileExists(goalCommandPath))) return
-  const existing = await readFile(goalCommandPath, "utf8")
-  if (existing.includes(managedCommandMarker)) return
-  throw new Error(`Refusing to overwrite user-owned OpenCode command: ${goalCommandPath}`)
+  return (await readOptionalInstallerConfig(target)) !== undefined
 }
 
 function assertStageSuccess(result: ReturnType<typeof runLegacy>, source: string): void {
@@ -114,12 +85,13 @@ function assertStageSuccess(result: ReturnType<typeof runLegacy>, source: string
   throw new Error(`OpenCode Goals could not safely update ${source}. No config files were changed.\n${details}`)
 }
 
-async function stageConfig(name: string): Promise<{ target: string; content: string; commandContent?: string }> {
+async function stageConfig(name: string): Promise<{ target: string; content: string; snapshot: InstallerConfigSnapshot; commandContent?: string }> {
   const stageDir = await mkdtemp(join(tmpdir(), "opencode-goal-config-stage-"))
   try {
     const source = join(configDir, name)
     const staged = join(stageDir, name)
-    await copyFile(source, staged)
+    const snapshot = await readInstallerConfig(source)
+    await writeFile(staged, snapshot.source, { encoding: "utf8", flag: "wx", mode: 0o600 })
 
     // First pass performs the semantic install/update. A second pass reaches the
     // legacy formatter's fixed point when it had to add a new plugin property,
@@ -129,6 +101,7 @@ async function stageConfig(name: string): Promise<{ target: string; content: str
 
     return {
       target: source,
+      snapshot,
       content: await readFile(staged, "utf8"),
       ...(!nativeGoalCommandMode
         ? { commandContent: await readFile(join(stageDir, "commands", "goal.md"), "utf8") }
@@ -140,25 +113,33 @@ async function stageConfig(name: string): Promise<{ target: string; content: str
 }
 
 async function installAcrossExistingConfigs(existing: string[]): Promise<void> {
-  await assertManagedCommandWritable()
+  const commandSnapshot = await readOptionalInstallerConfig(goalCommandPath)
+  if (!nativeGoalCommandMode && commandSnapshot && !commandSnapshot.source.includes(managedCommandMarker)) {
+    throw new Error(`Refusing to overwrite user-owned OpenCode command: ${goalCommandPath}`)
+  }
 
-  const plans = [] as Array<{ target: string; content: string; commandContent?: string }>
+  const plans = [] as Array<{ target: string; content: string; snapshot: InstallerConfigSnapshot; commandContent?: string }>
   for (const name of existing) plans.push(await stageConfig(name))
 
-  for (const plan of plans) await writeAtomic(plan.target, plan.content)
+  for (const plan of plans) {
+    parseJsonc(plan.content)
+    await assertInstallerConfigUnchanged(plan.target, plan.snapshot)
+  }
+  await assertInstallerConfigUnchanged(goalCommandPath, commandSnapshot)
+  for (const plan of plans) {
+    if (plan.content !== plan.snapshot.source) await writeInstallerConfig(plan.target, plan.content, plan.snapshot)
+  }
 
   if (nativeGoalCommandMode) {
-    if (await fileExists(goalCommandPath)) {
-      const existingCommand = await readFile(goalCommandPath, "utf8")
-      if (existingCommand.includes(managedCommandMarker)) {
-        await rm(goalCommandPath, { force: true })
-      }
+    if (commandSnapshot?.source.includes(managedCommandMarker)) {
+      await assertInstallerConfigUnchanged(goalCommandPath, commandSnapshot)
+      await rm(goalCommandPath, { force: true })
     }
   } else {
     const commandContent = plans[0]?.commandContent
     if (!commandContent) throw new Error("staged managed /goal command content is missing")
     await mkdir(commandDir, { recursive: true })
-    await writeAtomic(goalCommandPath, commandContent)
+    if (commandContent !== commandSnapshot?.source) await writeInstallerConfig(goalCommandPath, commandContent, commandSnapshot)
   }
 
   const pluginDir = join(configDir, "plugins")

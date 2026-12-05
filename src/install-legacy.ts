@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { isDeepStrictEqual } from "node:util"
 import { parseJsonc } from "./install-jsonc.js"
-import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { mkdir, readFile, rm } from "node:fs/promises"
+import { readInstallerConfig, readOptionalInstallerConfig, assertInstallerConfigUnchanged, writeInstallerConfig, type InstallerConfigSnapshot } from "./installer-config-io.js"
 import { homedir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -460,59 +461,24 @@ function rewritePluginConfig(source: string, mode: "install" | "uninstall"): { c
   return { content, changed }
 }
 
-async function fileExists(path: string): Promise<boolean> {
-  try {
-    await readFile(path)
-    return true
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return false
-    throw error
-  }
-}
-
-async function writeAtomic(target: string, content: string): Promise<void> {
-  const temporary = `${target}.opencode-goal-${process.pid}-${Date.now()}.tmp`
-  await writeFile(temporary, content, "utf8")
-  try {
-    await rename(temporary, target)
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException)?.code
-    if (code !== "EPERM" && code !== "EACCES" && code !== "EXDEV") {
-      await rm(temporary, { force: true })
-      throw error
-    }
-    await copyFile(temporary, target)
-    await rm(temporary, { force: true })
-  }
-}
-
-async function assertGoalCommandAvailable(): Promise<void> {
-  if (!(await fileExists(goalCommandPath))) return
-  const existing = await readFile(goalCommandPath, "utf8")
-  if (existing.includes(managedCommandMarker)) return
-  throw new Error(`Refusing to overwrite user-owned OpenCode command: ${goalCommandPath}`)
-}
-
-async function installManagedGoalCommand(): Promise<void> {
+async function installManagedGoalCommand(snapshot: InstallerConfigSnapshot | undefined): Promise<void> {
+  await assertInstallerConfigUnchanged(goalCommandPath, snapshot)
   if (nativeGoalCommandMode) {
-    if (!(await fileExists(goalCommandPath))) return
-    const existing = await readFile(goalCommandPath, "utf8")
-    if (existing.includes(managedCommandMarker)) {
-      await rm(goalCommandPath, { force: true })
-    }
+    if (snapshot?.source.includes(managedCommandMarker)) await rm(goalCommandPath, { force: true })
     return
   }
+  if (snapshot && !snapshot.source.includes(managedCommandMarker)) throw new Error(`Refusing to overwrite user-owned OpenCode command: ${goalCommandPath}`)
   await mkdir(commandDir, { recursive: true })
-  await writeAtomic(goalCommandPath, goalCommandContent)
+  if (snapshot?.source !== goalCommandContent) await writeInstallerConfig(goalCommandPath, goalCommandContent, snapshot)
 }
 
-async function removeManagedGoalCommand(): Promise<boolean> {
-  if (!(await fileExists(goalCommandPath))) return false
-  const existing = await readFile(goalCommandPath, "utf8")
-  if (!existing.includes(managedCommandMarker)) {
+async function removeManagedGoalCommand(snapshot: InstallerConfigSnapshot | undefined): Promise<boolean> {
+  if (!snapshot) return false
+  if (!snapshot.source.includes(managedCommandMarker)) {
     console.warn(`Preserved user-owned OpenCode command: ${goalCommandPath}`)
     return false
   }
+  await assertInstallerConfigUnchanged(goalCommandPath, snapshot)
   await rm(goalCommandPath, { force: true })
   return true
 }
@@ -525,19 +491,23 @@ async function removeLegacyLocalCopies(): Promise<void> {
 }
 
 async function uninstall(): Promise<void> {
-  const plans: Array<{ target: string; content: string; changed: boolean }> = []
+  const plans: Array<{ target: string; content: string; changed: boolean; snapshot: InstallerConfigSnapshot }> = []
+  const commandSnapshot = await readOptionalInstallerConfig(goalCommandPath)
   for (const target of uninstallCandidates()) {
-    if (!(await fileExists(target))) continue
-    const source = await readFile(target, "utf8")
-    const updated = rewritePluginConfig(source, "uninstall")
-    plans.push({ target, ...updated })
+    const snapshot = await readOptionalInstallerConfig(target)
+    if (!snapshot) continue
+    const updated = rewritePluginConfig(snapshot.source, "uninstall")
+    parseJsonc(updated.content)
+    plans.push({ target, snapshot, ...updated })
   }
 
+  for (const plan of plans) await assertInstallerConfigUnchanged(plan.target, plan.snapshot)
+  await assertInstallerConfigUnchanged(goalCommandPath, commandSnapshot)
   for (const plan of plans) {
-    if (plan.changed) await writeAtomic(plan.target, plan.content)
+    if (plan.changed) await writeInstallerConfig(plan.target, plan.content, plan.snapshot)
   }
   await removeLegacyLocalCopies()
-  const removedCommand = await removeManagedGoalCommand()
+  const removedCommand = await removeManagedGoalCommand(commandSnapshot)
 
   const changedCount = plans.filter((plan) => plan.changed).length
   console.log(changedCount > 0
@@ -552,30 +522,38 @@ async function uninstall(): Promise<void> {
 
 async function installOrUpdate(): Promise<void> {
   await mkdir(configDir, { recursive: true })
-  if (!nativeGoalCommandMode) await assertGoalCommandAvailable()
+  const commandSnapshot = await readOptionalInstallerConfig(goalCommandPath)
+  if (!nativeGoalCommandMode && commandSnapshot && !commandSnapshot.source.includes(managedCommandMarker)) {
+    throw new Error(`Refusing to overwrite user-owned OpenCode command: ${goalCommandPath}`)
+  }
 
   let target: string | undefined
+  let snapshot: InstallerConfigSnapshot | undefined
   for (const name of configCandidates) {
     const candidate = join(configDir, name)
-    if (await fileExists(candidate)) {
+    snapshot = await readOptionalInstallerConfig(candidate)
+    if (snapshot) {
       target = candidate
       break
     }
   }
+  await assertInstallerConfigUnchanged(goalCommandPath, commandSnapshot)
 
   if (!target) {
     target = join(configDir, "opencode.json")
     const initial = `${JSON.stringify({ $schema: "https://opencode.ai/config.json", [nativeGoalCommandMode ? "plugins" : "plugin"]: [packageSpec] }, null, 2)}\n`
-    await writeAtomic(target, initial)
+    await writeInstallerConfig(target, initial, undefined)
     console.log(`Installed OpenCode Goals ${packageVersion} in ${target}`)
   } else {
-    const source = await readFile(target, "utf8")
-    const updated = rewritePluginConfig(source, "install")
-    if (updated.changed) await writeAtomic(target, updated.content)
+    if (!snapshot) throw new Error("Missing inspected configuration snapshot")
+    const updated = rewritePluginConfig(snapshot.source, "install")
+    parseJsonc(updated.content)
+    if (updated.changed) await writeInstallerConfig(target, updated.content, snapshot)
+    else await assertInstallerConfigUnchanged(target, snapshot)
     console.log(`${updated.changed ? "Installed/updated" : "Already configured"} OpenCode Goals ${packageVersion} in ${target}`)
   }
 
-  await installManagedGoalCommand()
+  await installManagedGoalCommand(commandSnapshot)
   await removeLegacyLocalCopies()
   console.log(`Pinned plugin spec: ${packageSpec}`)
   console.log(nativeGoalCommandMode

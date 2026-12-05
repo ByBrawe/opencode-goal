@@ -14,7 +14,7 @@ Runtime imports must be declared as production dependencies. Optional OpenTUI pe
 entrypoints are verified from a production cache with peers omitted; the TUI
 entrypoint is verified separately with the supported OpenTUI/Solid host peer set.
 The installer bin must remain `bin/opencode-goal.js` and report package.json's exact
-version. Multi-config install/update must pin that version everywhere, preserve
+version. Config and managed-command writes use bounded strict UTF-8 snapshots, unchanged-content checks and same-directory temporary-file replacement without a truncating copy fallback. New files use exclusive hard-link publication; unsupported filesystems fail closed. This is not an atomic multi-file transaction or a lock shared with external editors; stop other config writers before installing. Leaf symlinks are refused. Multi-config install/update must pin that version everywhere, preserve
 user-owned command files and options, and uninstall must preserve project Goal state.
 Native V2 install also persists OpenCode's canonical plural `plugins` representation:
 valid legacy `plugin` entries are normalized into that list, while malformed entries

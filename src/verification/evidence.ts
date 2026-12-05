@@ -1,16 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
-import { promises as fs } from "node:fs"
-import path from "node:path"
+import { ArtifactSnapshotError, artifactText, readArtifactSnapshot } from "./artifact-snapshot.js"
 import type { EvidenceRecord, GoalRequirement, GoalState } from "../domain/types.js"
 import { retainEvidenceRecords } from "./retention.js"
-
-function assertInside(root: string, candidate: string): string {
-  const base = path.resolve(root)
-  const resolved = path.resolve(base, candidate)
-  const relative = path.relative(base, resolved)
-  if (relative.startsWith("..") || path.isAbsolute(relative)) throw new Error("evidence path escapes the project root")
-  return resolved
-}
 
 function addEvidence(goal: GoalState, evidence: EvidenceRecord): GoalState {
   const nextEvidence = retainEvidenceRecords(goal, [...goal.evidence, evidence])
@@ -77,30 +68,34 @@ export async function recordFileEvidence(goal: GoalState, input: {
     throw new Error("requirement does not have a host-verifiable file contract")
   }
   const now = input.now ?? Date.now()
-  const absolute = assertInside(input.root, requirement.file)
-  let content = ""
   let exists = true
   let regularFile = false
   let directory = false
+  let digest = ""
+  let passed = false
+  let problem: string | undefined
   try {
-    const info = await fs.stat(absolute)
-    regularFile = info.isFile()
-    directory = info.isDirectory()
-    if (regularFile) content = await fs.readFile(absolute, "utf8")
+    const snapshot = await readArtifactSnapshot(input.root,requirement.file)
+    regularFile = true
+    digest = snapshot.sha256
+    passed = requirement.contains === undefined || artifactText(snapshot.bytes).includes(requirement.contains)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
-    if (code !== "ENOENT") throw error
-    exists = false
+    if(code==="ENOENT")exists=false
+    else if(error instanceof ArtifactSnapshotError) {
+      directory=error.directory
+      problem=error.message
+    } else throw error
   }
-  const passed = exists && regularFile && (requirement.contains === undefined || content.includes(requirement.contains))
-  const digest = regularFile ? createHash("sha256").update(content).digest("hex") : ""
   const evidence: EvidenceRecord = {
     id: randomUUID(),
     kind: "file",
     trust: "host",
     summary: passed
       ? `Verified ${requirement.file}${requirement.contains === undefined ? " exists" : " contains the required text"}`
-      : exists && !regularFile
+      : problem
+        ? `Could not verify ${requirement.file}: ${problem}`
+        : exists && !regularFile
         ? `Could not verify ${requirement.file}: path is ${directory ? "a directory" : "not a regular file"}; expected a regular file`
         : `Could not verify ${requirement.file}${requirement.contains === undefined ? " exists" : " contains the required text"}`,
     createdAt: now,
@@ -113,6 +108,7 @@ export async function recordFileEvidence(goal: GoalState, input: {
       regularFile,
       ...(directory ? { directory: true } : {}),
       sha256: digest,
+      ...(problem ? { verificationError: problem } : {}),
       ...(requirement.contains === undefined ? {} : { contains: requirement.contains }),
     },
   }

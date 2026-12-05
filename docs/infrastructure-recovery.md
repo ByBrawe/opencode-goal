@@ -39,7 +39,7 @@ Automatic retries use bounded exponential backoff:
 15s -> 30s -> 60s -> 120s -> 240s -> 300s cap
 ```
 
-The recovery state is persisted, so restarting OpenCode does not erase the cooldown or require a manual `/goal resume`.
+The recovery state is persisted. On V1, startup restores pending retry timers. V2 retains recorded retry windows for inspection; a restart is not proof that the old timer or execution owner is still live. Use `/goalx status` and explicit `/goalx resume` after reviewing an unresolved V2 recovery.
 
 ## Single-owner rule
 
@@ -53,7 +53,7 @@ Goal does not inject another prompt. The host/provider still owns that turn.
 
 If the status API itself cannot be read during an outage, recovery treats the state as unknown and waits; uncertainty is never interpreted as permission to dispatch.
 
-If an explicit host `retry` remains stuck for two minutes, the recovery watchdog may abort only the active persisted Goal recovery turn and return it to the plugin's backoff path. It does not abort unrelated foreground/user work.
+A session-level `retry` observation does not identify the owner of the retrying turn. The V1 coordinator no longer aborts the entire session from this observation. It polls until a recognized idle boundary, or waits for the user to inspect the host. An explicit resume discards the old recovery window. A consumed retry marker is not replayed automatically.
 
 ## Idle and compaction interaction
 

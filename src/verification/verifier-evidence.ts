@@ -4,6 +4,7 @@ import path from "node:path"
 import type { EvidenceRecord, GoalState } from "../domain/types.js"
 import type { SemanticEvidenceRef, SemanticFileSnapshot, SemanticRequirementResult } from "./semantic.js"
 import { explicitFileTargets, requestsDeletion } from "./semantic-targets.js"
+import { artifactText, readArtifactSnapshot } from "./artifact-snapshot.js"
 
 export const DEFAULT_VERIFIER_TIMEOUT_MS = 60_000
 
@@ -183,14 +184,16 @@ export async function corroborateSemanticVerifierEvidence(
   hostEvidenceRecords: EvidenceRecord[],
 ): Promise<SemanticRequirementResult[]> {
   const cache = new Map<string, { content: string; sha256: string }>()
+  let cachedBytes=0
+  const maximumCachedBytes=64*1024*1024
   const hostEvidenceByID = new Map(hostEvidenceRecords.map((item) => [item.id, item]))
   const readCurrentFile = async (absolute: string) => {
     let cached = cache.get(absolute)
     if (!cached) {
-      const info = await fs.stat(absolute)
-      if (!info.isFile()) throw new Error(`verifier evidence must reference a regular file: ${absolute}`)
-      const content = await fs.readFile(absolute, "utf8")
-      cached = { content, sha256: createHash("sha256").update(content).digest("hex") }
+      const snapshot=await readArtifactSnapshot(root,absolute)
+      if(cachedBytes+snapshot.bytes.length>maximumCachedBytes)throw new Error("semantic artifact snapshot budget exceeded; narrow the audit")
+      cached = { content:artifactText(snapshot.bytes),sha256:snapshot.sha256 }
+      cachedBytes+=snapshot.bytes.length
       cache.set(absolute, cached)
     }
     return cached
@@ -326,8 +329,7 @@ export async function semanticFileSnapshotsCurrent(root: string, goal: GoalState
           const absolute = resolveInside(root, item.path)
           let digest = checked.get(absolute)
           if (!digest) {
-            if (!(await fs.stat(absolute)).isFile()) return false
-            digest = createHash("sha256").update(await fs.readFile(absolute, "utf8")).digest("hex")
+            digest = (await readArtifactSnapshot(root,absolute)).sha256
             checked.set(absolute, digest)
           }
           if (digest !== item.sha256) return false

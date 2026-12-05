@@ -56,7 +56,13 @@ function gateSection(goal: GoalState): string {
   }
   if (goal.status === "completed") {
     const summary = goal.completionSummary ? `\nCompletion summary: ${goal.completionSummary}` : ""
-    return `Completion gate: COMPLETED${summary}`
+    const receipt = goal.closureReceipt
+    const recorded = receipt?.schemaVersion === 1 && receipt.goalID === goal.id && receipt.revision === goal.revision
+      && Array.isArray(receipt.requirements) && Array.isArray(receipt.observations)
+    const receiptLine = recorded
+      ? `\nClosure receipt: recorded for r${receipt.revision}; ${receipt.requirements.length} required contracts, ${receipt.observations.length} evidence observations. Historical, not a fresh verification.`
+      : "\nClosure receipt: unavailable (legacy or invalid record); no new verification was performed."
+    return `Completion gate: COMPLETED${summary}${receiptLine}`
   }
 
   const audit = auditCompletion(goal)

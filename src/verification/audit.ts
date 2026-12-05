@@ -1,4 +1,5 @@
-import type { CompletionAudit, EvidenceRecord, GoalState } from "../domain/types.js"
+import { createHash } from "node:crypto"
+import type { CompletionAudit, EvidenceRecord, GoalClosureReceipt, GoalRequirement, GoalState } from "../domain/types.js"
 import { todoPlanIsCurrent } from "../runtime/todo-plan.js"
 
 function latestVerificationEvidence(goal: GoalState): EvidenceRecord[] {
@@ -10,6 +11,19 @@ function latestVerificationEvidence(goal: GoalState): EvidenceRecord[] {
     if (!previous || item.createdAt >= previous.createdAt) latest.set(key, item)
   }
   return [...latest.values()]
+}
+
+function requirementProof(goal: GoalState, requirement: GoalRequirement): EvidenceRecord[] {
+  return requirement.evidenceIDs
+    .map((id) => goal.evidence.find((item) => item.id === id))
+    .filter((item): item is NonNullable<typeof item> => Boolean(item))
+    .filter((item) => {
+      if (item.goalRevision !== goal.revision || item.passed !== true || item.trust === "agent" ||
+          item.kind === "agent_note" || !item.requirementIDs.includes(requirement.id)) return false
+      if (requirement.verification === "command") return item.trust === "host" && item.kind === "command" && item.source === requirement.command
+      if (requirement.verification === "file") return item.trust === "host" && item.kind === "file" && item.source === requirement.file
+      return item.trust === "verifier" || item.trust === "user"
+    })
 }
 
 export function auditCompletion(goal: GoalState): CompletionAudit {
@@ -38,16 +52,7 @@ export function auditCompletion(goal: GoalState): CompletionAudit {
       reasons.push(`requirement is not proven: ${requirement.text}`)
       continue
     }
-    const currentEvidence = requirement.evidenceIDs
-      .map((id) => goal.evidence.find((item) => item.id === id))
-      .filter((item): item is NonNullable<typeof item> => Boolean(item))
-      .filter((item) => {
-        if (item.goalRevision !== goal.revision || item.passed !== true || item.trust === "agent" ||
-            item.kind === "agent_note" || !item.requirementIDs.includes(requirement.id)) return false
-        if (requirement.verification === "command") return item.trust === "host" && item.kind === "command" && item.source === requirement.command
-        if (requirement.verification === "file") return item.trust === "host" && item.kind === "file" && item.source === requirement.file
-        return item.trust === "verifier" || item.trust === "user"
-      })
+    const currentEvidence = requirementProof(goal, requirement)
     if (currentEvidence.length === 0) {
       missingRequirementIDs.push(requirement.id)
       reasons.push(`requirement has no current trusted evidence: ${requirement.text}`)
@@ -60,11 +65,100 @@ export function auditCompletion(goal: GoalState): CompletionAudit {
   return { ok: reasons.length === 0, reasons, missingRequirementIDs: [...new Set(missingRequirementIDs)] }
 }
 
+type ReceiptObservation = GoalClosureReceipt["observations"][number]
+type ReceiptArtifact = NonNullable<ReceiptObservation["artifacts"]>[number]
+
+function sha256(text: string): string {
+  return createHash("sha256").update(text).digest("hex")
+}
+
+function validDigest(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/i.test(value)
+}
+
+function receiptArtifact(value: unknown): ReceiptArtifact | undefined {
+  if (!value || typeof value !== "object") return undefined
+  const item = value as { path?: unknown; sha256?: unknown; absent?: unknown }
+  if (typeof item.path !== "string" || !item.path || (item.absent !== true && !validDigest(item.sha256))) return undefined
+  const normalized = item.path.replace(/\\/g, "/")
+  // Keep ordinary workspace-relative paths. Hash absolute, traversal and
+  // control-character-containing names without publishing their raw values.
+  const safe = normalized.length <= 512 && !/^[A-Za-z]:|^\/|[\x00-\x1f\x7f]/.test(normalized)
+    && !normalized.split("/").includes("..")
+  return {
+    ...(safe ? { path: normalized } : {}),
+    pathSha256: sha256(item.path),
+    ...(item.absent === true ? { absent: true as const } : { sha256: item.sha256 as string }),
+  }
+}
+
+function readReceiptArray(value: unknown): unknown[] {
+  if (typeof value !== "string") return []
+  try {
+    const parsed: unknown = JSON.parse(value)
+    return Array.isArray(parsed) ? parsed : []
+  } catch { return [] }
+}
+
+function receiptObservation(item: EvidenceRecord): ReceiptObservation {
+  const metadata = item.metadata
+  const artifacts = readReceiptArray(metadata?.fileSnapshots)
+    .map(receiptArtifact).filter((entry): entry is ReceiptArtifact => entry !== undefined)
+  if (item.trust === "host" && item.kind === "file" && item.source) {
+    const artifact = receiptArtifact({ path: item.source, sha256: metadata?.sha256, absent: metadata?.absent })
+    if (artifact) artifacts.push(artifact)
+  }
+  const hostEvidenceIDs = [...new Set(readReceiptArray(metadata?.hostEvidenceIDs)
+    .filter((id): id is string => typeof id === "string" && !!id))]
+  const exitCode = metadata?.exitCode
+  return {
+    evidenceID: item.id,
+    trust: item.trust,
+    kind: item.kind,
+    createdAt: item.createdAt,
+    ...(item.source ? { sourceSha256: sha256(item.source) } : {}),
+    ...(typeof exitCode === "number" && Number.isSafeInteger(exitCode) ? { exitCode } : {}),
+    ...(validDigest(metadata?.outputSha256) ? { outputSha256: metadata.outputSha256 } : {}),
+    ...(artifacts.length ? { artifacts } : {}),
+    ...(hostEvidenceIDs.length ? { hostEvidenceIDs } : {}),
+  }
+}
+
+/** Build only after the existing completion audit has passed. No new checks,
+ * model calls, filesystem reads or authorization decisions happen here. */
+function closureReceipt(goal: GoalState, now: number): GoalClosureReceipt {
+  const selected = new Map<string, EvidenceRecord>()
+  const requirements = goal.requirements.filter(item => item.required).map(requirement => {
+    const proof = requirementProof(goal, requirement)
+    for (const item of proof) selected.set(item.id, item)
+    return { requirementID: requirement.id, verification: requirement.verification, evidenceIDs: [...new Set(proof.map(item => item.id))] }
+  })
+  // Include the current passing configured checks and host observations
+  // actually referenced by the verifier, where retained in the Goal ledger.
+  // Synthetic runtime/absence references stay as IDs, not invented observations.
+  for (const item of latestVerificationEvidence(goal)) {
+    if (item.trust === "host" && item.kind === "command" && item.passed === true && goal.checks.includes(item.source ?? "")) selected.set(item.id, item)
+  }
+  const hostIDs = new Set([...selected.values()].flatMap(item => receiptObservation(item).hostEvidenceIDs ?? []))
+  for (const item of goal.evidence) {
+    if (hostIDs.has(item.id) && item.goalRevision === goal.revision && item.trust === "host" && item.passed === true) selected.set(item.id, item)
+  }
+  return {
+    schemaVersion: 1,
+    goalID: goal.id,
+    revision: goal.revision,
+    completedAt: now,
+    auditSnapshotSha256: sha256(completionSnapshotIdentity(goal)),
+    requirements,
+    observations: [...selected.values()].map(receiptObservation),
+  }
+}
+
 export function completeGoal(goal: GoalState, summary: string, now = Date.now()): { goal: GoalState; audit: CompletionAudit } {
   const audit = auditCompletion(goal)
   if (!audit.ok) return { goal, audit }
   return {
-    goal: { ...goal, status: "completed", completionSummary: summary.trim() || "Goal completed with verified evidence.", updatedAt: now },
+    goal: { ...goal, status: "completed", completionSummary: summary.trim() || "Goal completed with verified evidence.", closureReceipt: closureReceipt(goal, now), updatedAt: now },
     audit,
   }
 }

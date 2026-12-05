@@ -209,6 +209,31 @@ export interface GoalRuntimeFingerprint {
   loopVersion?: string
 }
 
+/** Historical, read-only record of the proof accepted at completion. */
+export interface GoalClosureReceipt {
+  schemaVersion: 1
+  goalID: string
+  revision: number
+  completedAt: number
+  auditSnapshotSha256: string
+  requirements: Array<{
+    requirementID: string
+    verification: VerificationKind
+    evidenceIDs: string[]
+  }>
+  observations: Array<{
+    evidenceID: string
+    trust: EvidenceTrust
+    kind: EvidenceKind
+    createdAt: number
+    sourceSha256?: string
+    exitCode?: number
+    outputSha256?: string
+    artifacts?: Array<{ path?: string; pathSha256: string; sha256?: string; absent?: true }>
+    hostEvidenceIDs?: string[]
+  }>
+}
+
 export interface GoalState {
   schemaVersion: 1
   id: string
@@ -254,6 +279,8 @@ export interface GoalState {
   blockerAudit?: BlockerAudit
   progressNotes: ProgressNote[]
   completionSummary?: string
+  /** Optional for older completed snapshots; never an authority to complete or resume work. */
+  closureReceipt?: GoalClosureReceipt
   stopReason?: string
   /** Optimistic persistence generation. Older schema-v1 snapshots may omit it and are treated as generation 0. */
   storageGeneration?: number

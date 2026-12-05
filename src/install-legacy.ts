@@ -294,7 +294,9 @@ function configuredPluginSpec(value: unknown): string | undefined {
 }
 
 function isPackageSpec(value: unknown): boolean {
-  const spec = configuredPluginSpec(value)
+  // A native disabled registration still belongs to this package. An explicit
+  // install/update enables and pins it; uninstall removes either form.
+  const spec = configuredPluginSpec(value)?.replace(/^-/, "")
   return Boolean(spec && (spec === packageName || spec.startsWith(`${packageName}@`)))
 }
 
@@ -453,6 +455,8 @@ function rewritePluginConfig(source: string, mode: "install" | "uninstall"): { c
   const currentTarget = pluginArray(current, targetKey) ?? []
   const cleanedTarget = withoutGoalPlugins(currentTarget)
   const nextTarget = mode === "install" ? [...migratedLegacy, ...cleanedTarget, pinned] : cleanedTarget
+  // Preserve the original JSONC bytes when no target array change is needed.
+  if (isDeepStrictEqual(currentTarget, nextTarget)) return { content, changed }
   const shouldCreateTarget = mode === "install"
   const updatedTarget = rewritePluginArrayProperty(content, targetKey, nextTarget, shouldCreateTarget)
   content = updatedTarget.content

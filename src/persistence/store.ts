@@ -194,15 +194,15 @@ function uniqueStoredIDs(value: unknown, validate: (item: Record<string,unknown>
 }
 function validStoredRequirement(item: Record<string,unknown>): boolean {
   return storedText(item.text) && typeof item.required==="boolean" &&
-    ["pending","proven","failed","unknown","blocked"].includes(String(item.status)) &&
-    ["semantic","command","file"].includes(String(item.verification)) &&
+    typeof item.status==="string" && ["pending","proven","failed","unknown","blocked"].includes(item.status) &&
+    typeof item.verification==="string" && ["semantic","command","file"].includes(item.verification) &&
     storedStrings(item.evidenceIDs) && storedTime(item.updatedAt) &&
     (item.verification!=="command" || storedText(item.command)) &&
     (item.verification!=="file" || storedText(item.file))
 }
 function validStoredEvidence(item: Record<string,unknown>): boolean {
-  return ["command","file","diff","artifact","runtime","external","manual","agent_note"].includes(String(item.kind)) &&
-    ["host","verifier","user","agent"].includes(String(item.trust)) &&
+  return typeof item.kind==="string" && ["command","file","diff","artifact","runtime","external","manual","agent_note"].includes(item.kind) &&
+    typeof item.trust==="string" && ["host","verifier","user","agent"].includes(item.trust) &&
     typeof item.summary==="string" && storedTime(item.createdAt) &&
     storedCount(item.goalRevision) && storedStrings(item.requirementIDs) &&
     (item.passed===undefined || typeof item.passed==="boolean")
@@ -233,6 +233,10 @@ function validateState(value: unknown): GoalState | null {
   if (state.emptyTurnCount !== undefined && (!Number.isSafeInteger(state.emptyTurnCount) || Number(state.emptyTurnCount) < 0)) return null
   if (state.lastEmptyTurnAt !== undefined && (typeof state.lastEmptyTurnAt !== "number" || !Number.isFinite(state.lastEmptyTurnAt) || state.lastEmptyTurnAt < 0)) return null
   return value as GoalState
+}
+
+export function assertValidGoalSnapshot(state: unknown, file: string): asserts state is GoalState {
+  if (!validateState(state)) throw new GoalStoreIntegrityError(file,"invalid_state","refused to publish an invalid Goal snapshot")
 }
 
 function validateArchive(value: unknown, sessionID: string): GoalArchiveRecord | null {
@@ -495,6 +499,13 @@ export class GoalStore {
   async pruneHistory(sessionID: string, keep: number): Promise<GoalHistoryPruneResult> {
     if (!Number.isInteger(keep) || keep < 1) throw new Error("history prune keep must be a positive integer")
     return await this.#locked(sessionID, async () => {
+      // An unfinished queue publication uses an archive as a replay guard.
+      // Read under this same session lease; do not prune that evidence until
+      // the activation is recovered or explicitly abandoned.
+      const {GoalSequenceStore}=await import("./sequence-store.js")
+      const queue=await new GoalSequenceStore(this.directory).load(sessionID)
+      if (queue.items.some(item=>item.activating)) throw new GoalStoreConcurrencyError("live_replacement",
+        "Resolve the incomplete queue activation before pruning Goal history.",this.fileFor(sessionID))
       const records = await this.#history(sessionID)
       const kept = records.slice(0, keep)
       const removed = records.slice(keep)
@@ -531,7 +542,6 @@ export class GoalStore {
 
       // Restore claims the same durable ownership as a newly created Goal.
       await assertNoPersistedLoopAdmission(this.directory,sessionID)
-      if (current) await this.#archive(current, "replaced")
       const nextGeneration = Math.max(storageGeneration(source.goal), storageGeneration(current)) + 1
       const restored: GoalState = {
         ...source.goal,
@@ -541,6 +551,8 @@ export class GoalStore {
         updatedAt: now,
       }
       stampGoalRuntimeFingerprint(restored)
+      assertValidGoalSnapshot(restored,this.fileFor(sessionID))
+      if (current) await this.#archive(current, "replaced")
       await writeGoalStorageAtomic(this.directory, this.fileFor(sessionID), restored)
       this.#emitTransition(current, restored)
       return { ok: true, goal: restored, source }
@@ -550,6 +562,7 @@ export class GoalStore {
   async save(state: GoalState, options: { expectedGoal?: ExpectedGoalIdentity } = {}): Promise<void> {
     await this.#locked(state.sessionID, async () => {
       const file = this.fileFor(state.sessionID)
+      assertValidGoalSnapshot(state,file)
       const previous = await readStateFile(this.directory, file, state.sessionID)
       if (options.expectedGoal !== undefined && !matchesGoalIdentity(previous, options.expectedGoal)) {
         throw new GoalStoreConcurrencyError("stale_write", "authorized Goal identity changed before save", file)
@@ -605,12 +618,12 @@ export class GoalStore {
           )
         }
         stampGoalRuntimeFingerprint(state)
-        await this.#archive(previous, "replaced")
         nextGeneration = storageGeneration(previous) + 1
       }
 
       const persisted: GoalState = { ...state, storageGeneration: nextGeneration }
-      if (!validateState(persisted)) throw new GoalStoreIntegrityError(file,"invalid_state","refused to publish an invalid Goal snapshot")
+      assertValidGoalSnapshot(persisted,file)
+      if (previous && previous.id!==persisted.id) await this.#archive(previous,"replaced")
       await writeGoalStorageAtomic(this.directory, file, persisted)
       state.storageGeneration = nextGeneration
       this.#emitTransition(previous, persisted)

@@ -14,7 +14,7 @@ import type {
 import type { GoalState } from "../domain/types.js"
 import { acquireGoalStoreProcessLock } from "./process-lock.js"
 import { assertNoPersistedLoopAdmission } from "./loop-reservation.js"
-import { writeGoalStorageAtomic as writeAtomic, readGoalStorageText, assertGoalStoragePathSafe, GoalStore, GoalStoreIntegrityError, GoalStoreConcurrencyError, matchesGoalIdentity, type ExpectedGoalIdentity, type GoalArchiveRecord } from "./store.js"
+import { writeGoalStorageAtomic as writeAtomic, readGoalStorageText, assertGoalStoragePathSafe, assertValidGoalSnapshot, GoalStore, GoalStoreIntegrityError, GoalStoreConcurrencyError, matchesGoalIdentity, type ExpectedGoalIdentity, type GoalArchiveRecord } from "./store.js"
 
 function shard(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 32)
@@ -97,7 +97,9 @@ function emptySequence(sessionID: string, now = Date.now()): GoalSequenceState {
 }
 
 function nextSequence(state: GoalSequenceState, items: QueuedGoalSpec[], now = Date.now()): GoalSequenceState {
-  return { ...state, generation: state.generation + 1, items, updatedAt: now }
+  const next={ ...state, generation: state.generation + 1, items, updatedAt: now }
+  if (!validateSequence(next,state.sessionID)) throw new Error("Refused to publish an invalid Goal sequence snapshot")
+  return next
 }
 
 function matchesPrefix(items: QueuedGoalSpec[], prefix: string): QueuedGoalSpec[] {
@@ -214,11 +216,12 @@ export class GoalSequenceStore {
         throw new GoalStoreConcurrencyError("stale_write", "authorized Goal identity changed before queue promotion", this.goals.fileFor(sessionID))
       }
       if (current?.id === head.id) {
+        if (!head.activating) throw new GoalSequenceIntegrityError(this.fileFor(sessionID),"invalid_state","live Goal matches a queue entry without an activation checkpoint")
         sequence = nextSequence(sequence, sequence.items.slice(1), now)
         await writeAtomic(this.directory, this.fileFor(sessionID), sequence)
         return { ok: true, goal: current, queued: head, recovered: true, remaining: sequence.items.length }
       }
-      if (head.activating) {
+      {
         const archive = this.goals.archiveFileFor(sessionID,head.id)
         await assertGoalStoragePathSafe(this.directory,archive)
         let archived = false
@@ -259,6 +262,7 @@ export class GoalSequenceStore {
         pendingContinuation: true,
       }
 
+      assertValidGoalSnapshot(next,this.goals.fileFor(sessionID))
       if (current) {
         const archive: GoalArchiveRecord = {
           schemaVersion: 1,
@@ -270,9 +274,9 @@ export class GoalSequenceStore {
         }
         await writeAtomic(this.directory, this.goals.archiveFileFor(sessionID, current.id), archive)
       }
+      const finalSequence = nextSequence(sequence, sequence.items.slice(1), now)
       await writeAtomic(this.directory, this.goals.fileFor(sessionID), next)
 
-      const finalSequence = nextSequence(sequence, sequence.items.slice(1), now)
       await writeAtomic(this.directory, this.fileFor(sessionID), finalSequence)
       return { ok: true, goal: next, queued, recovered: false, remaining: finalSequence.items.length }
     })

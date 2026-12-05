@@ -174,16 +174,14 @@ export function installGoalSequence(input: PluginInput, hooks: PluginHooks): voi
     const type = String(eventInput?.event?.type ?? "")
     const sessionID = eventSessionID(eventInput)
     if (type === "session.idle" && sessionID) {
-      const current = await goals.load(sessionID)
-      if (current?.status === "completed" && current.execution?.agent && current.execution.agent.trim().toLowerCase() !== "plan") {
-        try {
-          const promoted = await sequences.promoteNext(sessionID)
-          if (promoted.ok) {
-            await showGoalToast(input.client, `Sequence advanced: ${promoted.goal.objective}`, "success")
-          }
-        } catch {
-          await showGoalToast(input.client, "Goal sequence could not advance safely. Run /goal doctor.", "warning")
+      try {
+        const current=await goals.load(sessionID)
+        if (current?.status==="completed" && current.execution?.agent && current.execution.agent.trim().toLowerCase()!=="plan") {
+          const promoted=await sequences.promoteNext(sessionID,Date.now(),{expectedGoal:{id:current.id,revision:current.revision,status:"completed"}})
+          if (promoted.ok) await showGoalToast(input.client,`Sequence advanced: ${promoted.goal.objective}`,"success")
         }
+      } catch {
+        await showGoalToast(input.client,"Goal sequence could not advance safely. Run /goal doctor.","warning")
       }
     }
     await eventHook(eventInput)

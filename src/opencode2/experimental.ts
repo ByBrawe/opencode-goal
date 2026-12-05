@@ -172,6 +172,17 @@ function firstString(...values: unknown[]): string | undefined {
   return undefined
 }
 
+// Native hosts may return a rejection envelope instead of throwing. An ID
+// included in such an envelope is not evidence of a successful admission.
+function assertGoalPromptAccepted(response: unknown): void {
+  const outer = record(response)
+  const inner = record(outer?.data)
+  if (response === false || outer?.accepted === false || outer?.error ||
+      outer?.data === false || inner?.accepted === false || inner?.error) {
+    throw new Error("Native Goal prompt was rejected or not confirmed; inspect the session before retrying.")
+  }
+}
+
 function positiveNumber(value: unknown): number | undefined {
   const number = Number(value)
   return Number.isFinite(number) && number > 0 ? number : undefined
@@ -1110,6 +1121,7 @@ export async function executeOpenCode2DirectGoalCommand(
     ...(input.delivery !== undefined ? { delivery: input.delivery } : {}),
   }
   const admitted = await ctx.session.prompt({ ...promptInput, resume: false })
+  assertGoalPromptAccepted(admitted)
   const messageID = firstString(record(admitted)?.id, nestedRecord(admitted, "data")?.id)
   if (!messageID) {
     throw new Error("OpenCode Goals V2 direct lifecycle did not receive a host user-message ID; no Goal state was changed.")
@@ -1143,6 +1155,7 @@ export async function executeOpenCode2DirectGoalCommand(
 
   try {
     const resumed = await ctx.session.prompt({ ...promptInput, id: messageID, resume: true })
+    assertGoalPromptAccepted(resumed)
     const resumedMessageID = firstString(record(resumed)?.id, nestedRecord(resumed, "data")?.id)
     if (resumedMessageID && resumedMessageID !== messageID) {
       revokeCapability(runtime, capability)
@@ -1639,12 +1652,15 @@ export const OpenCode2GoalsExperimental = {
       goalID: string,
       revision: number,
       error: unknown,
+      admissionUncertain = false,
     ) => {
       if (lifecycleAbort.signal.aborted) return
       try {
         const { store } = await coordinatorGoal(sessionID)
         if (lifecycleAbort.signal.aborted) return
-        const transient = isTransientInfrastructureError(error)
+        // A lost reply after native invocation can hide accepted model work.
+        // Generic retries allocate a new ID and must not replay that work.
+        const transient = !admissionUncertain && isTransientInfrastructureError(error)
         const result = await mutateGoal(store, sessionID, (latest) => {
           if (latest.id !== goalID || latest.revision !== revision || latest.status !== "active") return null
           if (transient) {
@@ -1653,7 +1669,9 @@ export const OpenCode2GoalsExperimental = {
               reason: String(error),
             })
           }
-          return pauseGoal(latest, `Continuation dispatch failed: ${String(error)}`)
+          return pauseGoal(latest, admissionUncertain
+            ? `Continuation admission or resume unconfirmed; inspect the native session before /goalx resume: ${String(error)}`
+            : `Continuation dispatch failed: ${String(error)}`)
         })
         if (!result?.wrote || lifecycleAbort.signal.aborted) return
         if (transient) armHostLimitRetry(result.goal)
@@ -1680,6 +1698,7 @@ export const OpenCode2GoalsExperimental = {
         || currentExecutionGeneration(runtime, sessionID) !== generation
         || workTools.currentSteeringEpoch(sessionID) !== steeringEpoch
       let messageID = ""
+      let admissionInvoked = false
       let resumeOwnsSlot = false
       try {
         const { directory, store, goal } = await coordinatorGoal(sessionID)
@@ -1733,7 +1752,10 @@ export const OpenCode2GoalsExperimental = {
             opencode_goal_revision: goal.revision,
           },
         }
+        if (superseded()) return
+        admissionInvoked = true
         const admitted = await ctx.session.prompt({ ...promptInput, resume: false })
+        assertGoalPromptAccepted(admitted)
         messageID = firstString(record(admitted)?.id, nestedRecord(admitted, "data")?.id) ?? ""
         if (!messageID) throw new Error("OpenCode 2 did not return a host user-message ID for Goal continuation admission")
         if (lifecycleAbort.signal.aborted) return
@@ -1764,18 +1786,19 @@ export const OpenCode2GoalsExperimental = {
             rememberOpenCode2GoalPrompt(autonomousRuntime, sessionID, messageID, latest, source)
             return ctx.session.prompt!({ ...promptInput, id: messageID, resume: true })
           }).then((resumed) => {
+            assertGoalPromptAccepted(resumed)
             const resumedMessageID = firstString(record(resumed)?.id, nestedRecord(resumed, "data")?.id)
             if (resumedMessageID && resumedMessageID !== messageID) {
               throw new Error("OpenCode 2 resumed Goal continuation with a different host user-message ID")
             }
           }).catch(async (error) => {
             forgetOpenCode2GoalPrompt(autonomousRuntime, sessionID, messageID)
-            if (!superseded()) await pauseAutonomousDispatchFailure(sessionID, goal.id, goal.revision, error)
+            if (!superseded()) await pauseAutonomousDispatchFailure(sessionID, goal.id, goal.revision, error, true)
           }).finally(() => autonomousDispatching.delete(sessionID))
         })
       } catch (error) {
         if (messageID) forgetOpenCode2GoalPrompt(autonomousRuntime, sessionID, messageID)
-        if (!superseded()) await pauseAutonomousDispatchFailure(sessionID, expectedGoal.id, expectedGoal.revision, error)
+        if (!superseded()) await pauseAutonomousDispatchFailure(sessionID, expectedGoal.id, expectedGoal.revision, error, admissionInvoked)
       } finally {
         // A deferred native resume owns the slot until its own finally.
         if (!resumeOwnsSlot) autonomousDispatching.delete(sessionID)
@@ -1868,6 +1891,7 @@ export const OpenCode2GoalsExperimental = {
       // An already-started admission may settle after unload. Preserve the
       // prepared record and inbox ID for a fresh instance; do not roll it back.
       if (lifecycleAbort.signal.aborted) throw new Error("Native Goal handoff is disposed")
+      assertGoalPromptAccepted(admitted)
       const admittedID = firstString(record(admitted)?.id, nestedRecord(admitted, "data")?.id)
       if (admittedID !== messageID) {
         throw new Error("OpenCode 2 unit handoff admission did not confirm the exact host message ID")
@@ -1936,6 +1960,7 @@ export const OpenCode2GoalsExperimental = {
           },
         })
         if (lifecycleAbort.signal.aborted) return true
+        assertGoalPromptAccepted(resumed)
         const resumedID = firstString(record(resumed)?.id, nestedRecord(resumed, "data")?.id)
         if (resumedID && resumedID !== messageID) {
           throw new Error("OpenCode 2 unit handoff resume returned a different host message ID")

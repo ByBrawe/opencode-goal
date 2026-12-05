@@ -224,8 +224,8 @@ export async function applyOpenCode2ControlPlaneMutation(
     if (result.ok) {
       return {
         goal: result.goal,
-        message: `Activated queued Goal ${shortID(result.goal.id)}: ${result.goal.objective}`,
-        kickoff: result.goal.status === "active",
+        message: `${result.recovered?"Recovered queue checkpoint for":"Activated queued"} Goal ${shortID(result.goal.id)}: ${result.goal.objective}`,
+        kickoff: result.goal.status === "active" && (!result.recovered || result.goal.pendingContinuation === true),
       }
     }
     if (result.reason === "empty") {

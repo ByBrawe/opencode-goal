@@ -300,30 +300,47 @@ async function readStateFile(directory: string, file: string, expectedSessionID?
   return state
 }
 
-async function writeAtomic(directory: string, target: string, value: unknown): Promise<void> {
+/** Publish a fully written same-directory temporary file. Windows sharing
+ * failures are retryable; unlinking the destination is never an acceptable
+ * rename fallback because it destroys the previous committed snapshot. */
+export async function writeGoalStorageAtomic(directory: string, target: string, value: unknown): Promise<void> {
   await assertGoalStoragePathSafe(directory, target)
-  await fs.mkdir(path.dirname(target), { recursive: true })
-  await assertGoalStoragePathSafe(directory, target)
-
+  const parent = path.dirname(target)
+  await fs.mkdir(parent,{recursive:true})
+  await assertGoalStoragePathSafe(directory,target)
+  const payload = JSON.stringify(value,null,2) + "\n"
   const temp = `${target}.${process.pid}.${randomUUID()}.tmp`
-  await assertGoalStoragePathSafe(directory, temp)
-  await fs.writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" })
-
-  for (let attempt = 0; ; attempt += 1) {
+  await assertGoalStoragePathSafe(directory,temp)
+  let created = false
+  try {
+    const handle = await fs.open(temp,"wx",0o600)
+    created = true
     try {
-      await assertGoalStoragePathSafe(directory, target)
-      await fs.rename(temp, target)
-      break
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (error instanceof GoalStoreIntegrityError || process.platform !== "win32" || !["EPERM", "EACCES", "EEXIST"].includes(String(code)) || attempt >= 5) {
-        await fs.rm(temp, { force: true }).catch(() => undefined)
-        throw error
+      await handle.writeFile(payload,"utf8")
+      await handle.sync()
+    } finally { await handle.close() }
+    for (let attempt=0;;attempt++) {
+      try {
+        await assertGoalStoragePathSafe(directory,target)
+        await fs.rename(temp,target)
+        break
+      } catch (error) {
+        const code=String((error as NodeJS.ErrnoException)?.code ?? "")
+        if (error instanceof GoalStoreIntegrityError || process.platform!=="win32" ||
+            !["EPERM","EACCES","EEXIST","EBUSY"].includes(code) || attempt>=5) throw error
+        await new Promise(resolve=>setTimeout(resolve,10*(attempt+1)))
       }
-      await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)))
-      await assertGoalStoragePathSafe(directory, target)
-      await fs.rm(target, { force: true }).catch(() => undefined)
     }
+    // Rename has committed. A directory fsync is best effort on filesystems
+    // that support it; never report an already published write as rejected.
+    if (process.platform!=="win32") {
+      try {
+        const dir=await fs.open(parent,"r")
+        try { await dir.sync() } finally { await dir.close() }
+      } catch {}
+    }
+  } finally {
+    if (created) await fs.rm(temp,{force:true}).catch(()=>undefined)
   }
 }
 
@@ -458,7 +475,7 @@ export class GoalStore {
         updatedAt: now,
       }
       stampGoalRuntimeFingerprint(restored)
-      await writeAtomic(this.directory, this.fileFor(sessionID), restored)
+      await writeGoalStorageAtomic(this.directory, this.fileFor(sessionID), restored)
       this.#emitTransition(current, restored)
       return { ok: true, goal: restored, source }
     })
@@ -527,7 +544,7 @@ export class GoalStore {
       }
 
       const persisted: GoalState = { ...state, storageGeneration: nextGeneration }
-      await writeAtomic(this.directory, file, persisted)
+      await writeGoalStorageAtomic(this.directory, file, persisted)
       state.storageGeneration = nextGeneration
       this.#emitTransition(previous, persisted)
     })
@@ -600,7 +617,7 @@ export class GoalStore {
       archivedAt,
       goal,
     }
-    await writeAtomic(this.directory, this.archiveFileFor(goal.sessionID, goal.id), record)
+    await writeGoalStorageAtomic(this.directory, this.archiveFileFor(goal.sessionID, goal.id), record)
   }
 
   async #locked<T>(sessionID: string, fn: () => Promise<T>): Promise<T> {

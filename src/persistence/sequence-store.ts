@@ -14,7 +14,7 @@ import type {
 import type { GoalState } from "../domain/types.js"
 import { acquireGoalStoreProcessLock } from "./process-lock.js"
 import { assertNoPersistedLoopAdmission } from "./loop-reservation.js"
-import { assertGoalStoragePathSafe, GoalStore, GoalStoreIntegrityError, GoalStoreConcurrencyError, matchesGoalIdentity, type ExpectedGoalIdentity, type GoalArchiveRecord } from "./store.js"
+import { writeGoalStorageAtomic as writeAtomic, assertGoalStoragePathSafe, GoalStore, GoalStoreIntegrityError, GoalStoreConcurrencyError, matchesGoalIdentity, type ExpectedGoalIdentity, type GoalArchiveRecord } from "./store.js"
 
 function shard(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 32)
@@ -92,31 +92,6 @@ async function readJson(file: string): Promise<unknown | null> {
   }
 }
 
-async function writeAtomic(directory: string, target: string, value: unknown): Promise<void> {
-  await assertGoalStoragePathSafe(directory, target)
-  await fs.mkdir(path.dirname(target), { recursive: true })
-  await assertGoalStoragePathSafe(directory, target)
-  const temp = `${target}.${process.pid}.${randomUUID()}.tmp`
-  await assertGoalStoragePathSafe(directory, temp)
-  await fs.writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" })
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await assertGoalStoragePathSafe(directory, target)
-      await fs.rename(temp, target)
-      return
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code
-      if (error instanceof GoalStoreIntegrityError || process.platform !== "win32" || !["EPERM", "EACCES", "EEXIST"].includes(String(code)) || attempt >= 5) {
-        await fs.rm(temp, { force: true }).catch(() => undefined)
-        throw error
-      }
-      await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)))
-      await assertGoalStoragePathSafe(directory, target)
-      await fs.rm(target, { force: true }).catch(() => undefined)
-    }
-  }
-}
-
 function emptySequence(sessionID: string, now = Date.now()): GoalSequenceState {
   return { schemaVersion: 1, sessionID, generation: 0, items: [], updatedAt: now }
 }
@@ -187,12 +162,11 @@ export class GoalSequenceStore {
   async remove(sessionID: string, prefix: string): Promise<GoalSequenceSelectResult> {
     return await this.#locked(sessionID, async () => {
       const state = await this.load(sessionID)
-      if (state.items.some((item) => item.activating)) return { ok: false, reason: "activating", matches: state.items.filter((item) => item.activating) }
       const matches = matchesPrefix(state.items, prefix)
       if (!matches.length) return { ok: false, reason: "not_found", matches: [] }
       if (matches.length > 1) return { ok: false, reason: "ambiguous", matches }
       const item = matches[0]!
-      if (item.activating) return { ok: false, reason: "activating", matches }
+      // Explicit removal abandons only the queue entry, not an already published Goal.
       const sequence = nextSequence(state, state.items.filter((entry) => entry.id !== item.id))
       await writeAtomic(this.directory, this.fileFor(sessionID), sequence)
       return { ok: true, item, sequence }
@@ -219,8 +193,8 @@ export class GoalSequenceStore {
   async clear(sessionID: string): Promise<GoalSequenceClearResult> {
     return await this.#locked(sessionID, async () => {
       const state = await this.load(sessionID)
-      const activating = state.items.filter((item) => item.activating)
-      if (activating.length) return { ok: false, reason: "activating", matches: activating }
+      // We hold the same session lease as promotion; clearing the queue
+      // cannot interrupt an in-progress publication or clear the live Goal.
       const removed = [...state.items]
       const sequence = nextSequence(state, [])
       await writeAtomic(this.directory, this.fileFor(sessionID), sequence)
@@ -242,6 +216,15 @@ export class GoalSequenceStore {
         sequence = nextSequence(sequence, sequence.items.slice(1), now)
         await writeAtomic(this.directory, this.fileFor(sessionID), sequence)
         return { ok: true, goal: current, queued: head, recovered: true, remaining: sequence.items.length }
+      }
+      if (head.activating) {
+        const archive = this.goals.archiveFileFor(sessionID,head.id)
+        await assertGoalStoragePathSafe(this.directory,archive)
+        let archived = false
+        try { await fs.lstat(archive); archived = true }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error }
+        if (archived) throw new GoalStoreConcurrencyError("live_replacement",
+          "Queued activation already has an archive record; remove its queue entry or clear the queue. It will not be replayed.",archive)
       }
       if (current && current.status !== "completed") return { ok: false, reason: "live_unfinished", current }
 

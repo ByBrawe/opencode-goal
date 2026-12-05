@@ -35,7 +35,7 @@ export function formatGoalSequence(current: GoalState | null, sequence: GoalSequ
     ? `${shortID(current.id)} [${current.status}] ${current.objective}`
     : "none"
   const queued = sequence.items.length ? sequence.items.map(queueLine).join("\n") : "- none"
-  return `Goal Sequence\nCurrent: ${live}\nPending: ${sequence.items.length}\n\nOrdered queue:\n${queued}\n\nOnly one Goal can be live/active at a time. Pending Goals are inert contracts until promoted in order.`
+  return `Goal Sequence\nCurrent: ${live}\nPending: ${sequence.items.length}\n\nOrdered queue:\n${queued}\n\nOnly one Goal can be live/active at a time. Pending Goals are inert contracts until promoted in order.${sequence.items[0]?.activating ? "\nActivation checkpoint incomplete. Use next to recover, or remove/clear the queued entry without changing the live Goal." : ""}`
 }
 
 function budgetPatch(parsed: ReturnType<typeof parseGoalCommand>): Partial<GoalBudget> {
@@ -90,7 +90,15 @@ export function installGoalSequence(input: PluginInput, hooks: PluginHooks): voi
     if (parsed.action === "next") {
       const promoted = await sequences.promoteNext(event.sessionID)
       if (promoted.ok) {
-        await commandHook({ ...event, arguments: "resume" }, output)
+        if (!promoted.recovered || (promoted.goal.status==="active" && promoted.goal.pendingContinuation)) {
+          await commandHook({ ...event, arguments: "resume" }, output)
+        } else {
+          // The head was published before the sequence checkpoint. Do not
+          // resume an already running, completed or deliberately paused Goal.
+          await commandHook({ ...event, arguments: "status" }, output)
+          const owned=textFromParts(output.parts)
+          translatedOutput(output,`Recovered queue checkpoint for Goal ${shortID(promoted.goal.id)}. Existing status: ${promoted.goal.status}. No new continuation requested.\nRespond with this sequence status only; do not perform work.`,owned,translations,event.sessionID)
+        }
         return
       }
 

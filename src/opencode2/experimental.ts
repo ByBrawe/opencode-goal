@@ -234,6 +234,22 @@ async function resolveOpenCode2VerifierModel(
   }
 }
 
+// Some hosts publish events from multiple locations on a shared stream.
+// Reject explicitly foreign envelopes before they can change execution ownership.
+// Older envelopes without location remain subject to session.get verification.
+function goalEventInLocation(ctx: OpenCode2ExperimentalContext, event: unknown): boolean {
+  const own = ctx.location
+  if (!own) return true
+  for (const location of [nestedRecord(event, "location"), nestedRecord(nestedRecord(event, "data"), "location")]) {
+    if (!location) continue
+    if (location.directory != null && (typeof location.directory !== "string" ||
+      !path.isAbsolute(location.directory) || (own.directory !== undefined &&
+      (!path.isAbsolute(own.directory) || path.relative(path.resolve(own.directory), path.resolve(location.directory)) !== "")))) return false
+    if (location.workspaceID != null && location.workspaceID !== (own.workspaceID ?? "")) return false
+  }
+  return true
+}
+
 function sessionIDFromEvent(event: unknown): string | undefined {
   const item = record(event)
   return firstString(
@@ -1290,7 +1306,7 @@ export const OpenCode2GoalsExperimental = {
     const toolProgressRuntime = createOpenCode2ToolProgressRuntime()
     const hostLimitRuntime = createOpenCode2HostLimitRuntime()
     const hostLimitRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
-    const autonomousDispatching = new Set<string>()
+    const autonomousDispatching = new Map<string, symbol>()
     // SDK 2.4.4: idle is not a proof that session-owned background work ended.
     const backgroundPending = new Set<string>()
     const backgroundChildren = new Map<string, Set<string>>()
@@ -1298,7 +1314,7 @@ export const OpenCode2GoalsExperimental = {
     const deferredBackground = new Map<string, {
       goalID: string; revision: number; generation: number; prompt: string; source: OpenCode2GoalContinuationSource
     }>()
-    const handoffDispatching = new Set<string>()
+    const handoffDispatching = new Map<string, symbol>()
     const handoffRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
     const pendingModelResume = new Map<string, { goalID: string; revision: number; generation: number }>()
     // A plain foreground "continue" has no Goal work-tool authority. Only a
@@ -1652,17 +1668,18 @@ export const OpenCode2GoalsExperimental = {
       goalID: string,
       revision: number,
       error: unknown,
-      admissionUncertain = false,
+      admissionUncertain: boolean,
+      stillCurrent: () => boolean,
     ) => {
-      if (lifecycleAbort.signal.aborted) return
+      if (!stillCurrent()) return
       try {
         const { store } = await coordinatorGoal(sessionID)
-        if (lifecycleAbort.signal.aborted) return
+        if (!stillCurrent()) return
         // A lost reply after native invocation can hide accepted model work.
         // Generic retries allocate a new ID and must not replay that work.
         const transient = !admissionUncertain && isTransientInfrastructureError(error)
         const result = await mutateGoal(store, sessionID, (latest) => {
-          if (latest.id !== goalID || latest.revision !== revision || latest.status !== "active") return null
+          if (!stillCurrent() || latest.id !== goalID || latest.revision !== revision || latest.status !== "active") return null
           if (transient) {
             return enterInfrastructureRecovery(latest, {
               kind: "continuation_dispatch",
@@ -1673,7 +1690,7 @@ export const OpenCode2GoalsExperimental = {
             ? `Continuation admission or resume unconfirmed; inspect the native session before /goalx resume: ${String(error)}`
             : `Continuation dispatch failed: ${String(error)}`)
         })
-        if (!result?.wrote || lifecycleAbort.signal.aborted) return
+        if (!result?.wrote || !stillCurrent()) return
         if (transient) armHostLimitRetry(result.goal)
       } catch {
         // Failure recovery is advisory to the original transport error. Never
@@ -1691,10 +1708,15 @@ export const OpenCode2GoalsExperimental = {
 
       // Claim before the first await: concurrent triggers must not both
       // pass the guard while resolving the same persisted Goal.
-      autonomousDispatching.add(sessionID)
+      const dispatchOwner = Symbol("goal-continuation")
+      autonomousDispatching.set(sessionID, dispatchOwner)
+      const releaseDispatch = () => {
+        if (autonomousDispatching.get(sessionID) === dispatchOwner) autonomousDispatching.delete(sessionID)
+      }
       const generation = currentExecutionGeneration(runtime, sessionID)
       const steeringEpoch = workTools.currentSteeringEpoch(sessionID)
       const superseded = () => lifecycleAbort.signal.aborted
+        || autonomousDispatching.get(sessionID) !== dispatchOwner
         || currentExecutionGeneration(runtime, sessionID) !== generation
         || workTools.currentSteeringEpoch(sessionID) !== steeringEpoch
       let messageID = ""
@@ -1703,7 +1725,7 @@ export const OpenCode2GoalsExperimental = {
       try {
         const { directory, store, goal } = await coordinatorGoal(sessionID)
         if (
-          lifecycleAbort.signal.aborted
+          superseded()
           || !goal
           || goal.id !== expectedGoal.id
           || goal.revision !== expectedGoal.revision
@@ -1714,18 +1736,19 @@ export const OpenCode2GoalsExperimental = {
         ) return
 
         const companion = await companionReservation(ctx, directory, sessionID)
-        if (lifecycleAbort.signal.aborted) return
+        if (superseded()) return
         if (companion) {
           await mutateGoal(store, sessionID, latest => {
-            if (lifecycleAbort.signal.aborted || latest.id !== goal.id || latest.revision !== goal.revision || latest.status !== "active") return null
+            if (superseded() || latest.id !== goal.id || latest.revision !== goal.revision || latest.status !== "active") return null
             return pauseGoal(latest, companion + " Use a separate session or resolve the other owner, then /goalx resume.")
           })
-          forgetBackgroundContinuation(sessionID)
+          if (!superseded()) forgetBackgroundContinuation(sessionID)
           return
         }
         // The peer RPC is asynchronous; never dispatch a superseded revision.
         const refreshed = await store.load(sessionID)
         if (superseded() || !refreshed || refreshed.id !== goal.id || refreshed.revision !== goal.revision || refreshed.status !== "active"
+          || isReadOnlyAgent(refreshed.execution?.agent)
           || budgetLimitHits(refreshed.usage, refreshed.budget).length > 0
           || Boolean(refreshed.infrastructureRecovery?.nextRetryAt && refreshed.infrastructureRecovery.nextRetryAt > Date.now())) return
 
@@ -1753,12 +1776,17 @@ export const OpenCode2GoalsExperimental = {
           },
         }
         if (superseded()) return
-        admissionInvoked = true
-        const admitted = await ctx.session.prompt({ ...promptInput, resume: false })
+        // Admission is not model completion. Bound only the response wait;
+        // a timeout remains uncertain and must never trigger a new prompt ID.
+        const admitted = await withinGoalHostWait("continuation admission", () => {
+          if (superseded()) throw new Error("Goal continuation superseded before admission")
+          admissionInvoked = true
+          return ctx.session.prompt!({ ...promptInput, resume: false })
+        }, 30000)
         assertGoalPromptAccepted(admitted)
         messageID = firstString(record(admitted)?.id, nestedRecord(admitted, "data")?.id) ?? ""
         if (!messageID) throw new Error("OpenCode 2 did not return a host user-message ID for Goal continuation admission")
-        if (lifecycleAbort.signal.aborted) return
+        if (superseded()) return
 
         // Do not give an admitted message execution ownership until its
         // revision, budget, location and foreground boundary are rechecked.
@@ -1774,7 +1802,7 @@ export const OpenCode2GoalsExperimental = {
             if (currentDirectory !== directory || superseded()) return
             const latest = await store.load(sessionID)
             if (superseded() || !latest || latest.id !== goal.id || latest.revision !== goal.revision || latest.status !== "active") return
-            if (budgetLimitHits(latest.usage, latest.budget).length > 0
+            if (isReadOnlyAgent(latest.execution?.agent) || budgetLimitHits(latest.usage, latest.budget).length > 0
               || Boolean(latest.infrastructureRecovery?.nextRetryAt && latest.infrastructureRecovery.nextRetryAt > Date.now())) return
             if (companion || backgroundPending.has(sessionID)) {
               await mutateGoal(store, sessionID, live => {
@@ -1793,15 +1821,15 @@ export const OpenCode2GoalsExperimental = {
             }
           }).catch(async (error) => {
             forgetOpenCode2GoalPrompt(autonomousRuntime, sessionID, messageID)
-            if (!superseded()) await pauseAutonomousDispatchFailure(sessionID, goal.id, goal.revision, error, true)
-          }).finally(() => autonomousDispatching.delete(sessionID))
+            if (!superseded()) await pauseAutonomousDispatchFailure(sessionID, goal.id, goal.revision, error, true, () => !superseded())
+          }).finally(releaseDispatch)
         })
       } catch (error) {
         if (messageID) forgetOpenCode2GoalPrompt(autonomousRuntime, sessionID, messageID)
-        if (!superseded()) await pauseAutonomousDispatchFailure(sessionID, expectedGoal.id, expectedGoal.revision, error, admissionInvoked)
+        if (!superseded()) await pauseAutonomousDispatchFailure(sessionID, expectedGoal.id, expectedGoal.revision, error, admissionInvoked, () => !superseded())
       } finally {
         // A deferred native resume owns the slot until its own finally.
-        if (!resumeOwnsSlot) autonomousDispatching.delete(sessionID)
+        if (!resumeOwnsSlot) releaseDispatch()
       }
     }
 
@@ -1915,10 +1943,12 @@ export const OpenCode2GoalsExperimental = {
       if (handoff.phase === "dispatched") return true
       if (target.status !== "active" || handoff.phase !== "dispatch_pending") return false
 
-      handoffDispatching.add(target.sessionID)
+      const dispatchOwner = Symbol("goal-handoff")
+      handoffDispatching.set(target.sessionID, dispatchOwner)
       const generation = currentExecutionGeneration(runtime, target.sessionID)
       const steeringEpoch = workTools.currentSteeringEpoch(target.sessionID)
       const superseded = () => lifecycleAbort.signal.aborted
+        || handoffDispatching.get(target.sessionID) !== dispatchOwner
         || runtime.activeExecutionGenerationBySession.has(target.sessionID)
         || backgroundPending.has(target.sessionID)
         || currentExecutionGeneration(runtime, target.sessionID) !== generation
@@ -1977,7 +2007,7 @@ export const OpenCode2GoalsExperimental = {
         forgetOpenCode2GoalPrompt(autonomousRuntime, target.sessionID, messageID)
         return false
       } finally {
-        handoffDispatching.delete(target.sessionID)
+        if (handoffDispatching.get(target.sessionID) === dispatchOwner) handoffDispatching.delete(target.sessionID)
       }
     }
 
@@ -2319,7 +2349,7 @@ export const OpenCode2GoalsExperimental = {
           const events = ctx.event!.subscribe({ signal: lifecycleAbort.signal })
           for await (const event of events) {
             if (lifecycleAbort.signal.aborted) break
-            if (seenLifecycleEvent(event)) continue
+            if (!goalEventInLocation(ctx, event) || seenLifecycleEvent(event)) continue
             const type = firstString(record(event)?.type)
             if (type === "location.shutdown") {
               const location = nestedRecord(event, "location")

@@ -164,11 +164,67 @@ function samePersistedGoalState(left: GoalState, right: GoalState): boolean {
   return isDeepStrictEqual(leftSemantic, rightSemantic)
 }
 
+const STORED_GOAL_STATUSES = new Set(["active","paused","waiting_user","blocked","budget_limited","usage_limited","handoff_pending","handed_off","completed"])
+function storedObject(value: unknown): value is Record<string,unknown> {
+  return value!==null && typeof value==="object" && !Array.isArray(value)
+}
+function storedText(value: unknown): value is string {
+  return typeof value==="string" && !!value.trim()
+}
+function storedStrings(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(item=>typeof item==="string")
+}
+function storedCount(value: unknown): boolean {
+  return Number.isSafeInteger(value) && Number(value)>=0
+}
+function storedNumber(value: unknown): boolean {
+  return typeof value==="number" && Number.isFinite(value) && value>=0
+}
+function storedTime(value: unknown): boolean {
+  return storedNumber(value) && Number(value)<=8.64e15
+}
+function uniqueStoredIDs(value: unknown, validate: (item: Record<string,unknown>)=>boolean): boolean {
+  if (!Array.isArray(value)) return false
+  const ids=new Set<string>()
+  for (const item of value) {
+    if (!storedObject(item) || !storedText(item.id) || ids.has(item.id) || !validate(item)) return false
+    ids.add(item.id)
+  }
+  return true
+}
+function validStoredRequirement(item: Record<string,unknown>): boolean {
+  return storedText(item.text) && typeof item.required==="boolean" &&
+    ["pending","proven","failed","unknown","blocked"].includes(String(item.status)) &&
+    ["semantic","command","file"].includes(String(item.verification)) &&
+    storedStrings(item.evidenceIDs) && storedTime(item.updatedAt) &&
+    (item.verification!=="command" || storedText(item.command)) &&
+    (item.verification!=="file" || storedText(item.file))
+}
+function validStoredEvidence(item: Record<string,unknown>): boolean {
+  return ["command","file","diff","artifact","runtime","external","manual","agent_note"].includes(String(item.kind)) &&
+    ["host","verifier","user","agent"].includes(String(item.trust)) &&
+    typeof item.summary==="string" && storedTime(item.createdAt) &&
+    storedCount(item.goalRevision) && storedStrings(item.requirementIDs) &&
+    (item.passed===undefined || typeof item.passed==="boolean")
+}
 function validateState(value: unknown): GoalState | null {
   if (!value || typeof value !== "object") return null
   const state = value as Partial<GoalState>
-  if (state.schemaVersion !== 1 || typeof state.id !== "string" || typeof state.sessionID !== "string" || typeof state.objective !== "string") return null
-  if (!Array.isArray(state.requirements) || !Array.isArray(state.evidence) || !validGeneration(state.storageGeneration)) return null
+  if (state.schemaVersion !== 1 || !storedText(state.id) || !storedText(state.sessionID) || !storedText(state.objective)) return null
+  if (typeof state.status!=="string" || !STORED_GOAL_STATUSES.has(state.status) ||
+      !storedCount(state.revision) || Number(state.revision)<1 ||
+      !storedTime(state.createdAt) || !storedTime(state.updatedAt)) return null
+  if (!uniqueStoredIDs(state.requirements,validStoredRequirement) || !state.requirements?.some(item=>item.required) ||
+      !uniqueStoredIDs(state.evidence,validStoredEvidence) || !validGeneration(state.storageGeneration)) return null
+  const budget=state.budget
+  const usage=state.usage
+  if (!storedObject(budget) || ![budget.maxTurns,budget.maxTokens,budget.maxCost,budget.maxRuntimeMs].every(storedNumber) ||
+      !storedObject(usage) || ![usage.turns,usage.tokens,usage.cost,usage.runtimeMs].every(storedNumber) ||
+      !storedStrings(usage.seenMessageIDs)) return null
+  if (!storedStrings(state.checks) || (state.constraints!==undefined && !storedStrings(state.constraints)) ||
+      !storedCount(state.progressRevision) || !storedCount(state.observedProgressRevision) || !storedCount(state.stalledTurns) ||
+      !Array.isArray(state.progressNotes) || !state.progressNotes.every(note=>storedObject(note) && storedTime(note.time) &&
+        typeof note.summary==="string" && typeof note.next==="string")) return null
   if (state.completionMode !== undefined && state.completionMode !== "verified" && state.completionMode !== "continuous") return null
   if (state.notifyCommand !== undefined && (typeof state.notifyCommand !== "string" || !state.notifyCommand.trim())) return null
   if (!validRuntimeFingerprint(state.runtimeFingerprint)) return null
@@ -184,7 +240,7 @@ function validateArchive(value: unknown, sessionID: string): GoalArchiveRecord |
   const archive = value as Partial<GoalArchiveRecord>
   if (archive.schemaVersion !== 1 || archive.sessionID !== sessionID || typeof archive.goalID !== "string") return null
   if (archive.reason !== "cleared" && archive.reason !== "replaced") return null
-  if (typeof archive.archivedAt !== "number" || !Number.isFinite(archive.archivedAt)) return null
+  if (!storedTime(archive.archivedAt)) return null
   const goal = validateState(archive.goal)
   if (!goal || goal.sessionID !== sessionID || goal.id !== archive.goalID) return null
   return { ...archive, goal } as GoalArchiveRecord
@@ -280,11 +336,21 @@ export async function assertGoalStoragePathSafe(directory: string, target: strin
   }
 }
 
+/** Read a regular storage file with strict UTF-8. Malformed data must never
+ * become an empty contract or silently acquire replacement characters. */
+export async function readGoalStorageText(file: string): Promise<string> {
+  const info=await fs.lstat(file)
+  if (!info.isFile() || info.isSymbolicLink()) throw new GoalStoreIntegrityError(file,"unsafe_path","storage record is not a regular file")
+  const raw=await fs.readFile(file)
+  try { return new TextDecoder("utf-8",{fatal:true,ignoreBOM:false}).decode(raw) }
+  catch { throw new GoalStoreIntegrityError(file,"invalid_json","storage record is not valid UTF-8") }
+}
+
 async function readStateFile(directory: string, file: string, expectedSessionID?: string): Promise<GoalState | null> {
   await assertGoalStoragePathSafe(directory, file)
   let raw: string
   try {
-    raw = await fs.readFile(file, "utf8")
+    raw = await readGoalStorageText(file)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     if (code === "ENOENT") return null
@@ -544,6 +610,7 @@ export class GoalStore {
       }
 
       const persisted: GoalState = { ...state, storageGeneration: nextGeneration }
+      if (!validateState(persisted)) throw new GoalStoreIntegrityError(file,"invalid_state","refused to publish an invalid Goal snapshot")
       await writeGoalStorageAtomic(this.directory, file, persisted)
       state.storageGeneration = nextGeneration
       this.#emitTransition(previous, persisted)
@@ -593,7 +660,7 @@ export class GoalStore {
       await assertGoalStoragePathSafe(this.directory, file)
       let raw: string
       try {
-        raw = await fs.readFile(file, "utf8")
+        raw = await readGoalStorageText(file)
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code
         if (code === "ENOENT") continue
@@ -602,6 +669,9 @@ export class GoalStore {
       const value = parseStoredJson(raw, file)
       const record = validateArchive(value, sessionID)
       if (!record) throw new GoalStoreIntegrityError(file, "invalid_archive", archiveIntegrityDetail(value))
+      if (path.relative(this.archiveFileFor(sessionID,record.goalID),file)!=="") {
+        throw new GoalStoreIntegrityError(file,"invalid_archive","archive identity does not match its canonical shard")
+      }
       records.push(record)
     }
     records.sort((a, b) => b.archivedAt - a.archivedAt || b.goal.updatedAt - a.goal.updatedAt || a.goalID.localeCompare(b.goalID))

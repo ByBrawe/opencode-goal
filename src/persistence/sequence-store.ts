@@ -14,7 +14,7 @@ import type {
 import type { GoalState } from "../domain/types.js"
 import { acquireGoalStoreProcessLock } from "./process-lock.js"
 import { assertNoPersistedLoopAdmission } from "./loop-reservation.js"
-import { writeGoalStorageAtomic as writeAtomic, assertGoalStoragePathSafe, GoalStore, GoalStoreIntegrityError, GoalStoreConcurrencyError, matchesGoalIdentity, type ExpectedGoalIdentity, type GoalArchiveRecord } from "./store.js"
+import { writeGoalStorageAtomic as writeAtomic, readGoalStorageText, assertGoalStoragePathSafe, GoalStore, GoalStoreIntegrityError, GoalStoreConcurrencyError, matchesGoalIdentity, type ExpectedGoalIdentity, type GoalArchiveRecord } from "./store.js"
 
 function shard(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 32)
@@ -81,12 +81,12 @@ export class GoalSequenceIntegrityError extends Error {
   }
 }
 
-async function readJson(file: string): Promise<unknown | null> {
+async function readJson(file: string): Promise<unknown | undefined> {
   try {
-    return JSON.parse(await fs.readFile(file, "utf8"))
+    return JSON.parse(await readGoalStorageText(file))
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
-    if (code === "ENOENT") return null
+    if (code === "ENOENT") return undefined
     if (error instanceof SyntaxError) throw new GoalSequenceIntegrityError(file, "invalid_json", "file is not valid JSON")
     throw error
   }
@@ -129,7 +129,7 @@ export class GoalSequenceStore {
     const file = this.fileFor(sessionID)
     await assertGoalStoragePathSafe(this.directory, file)
     const value = await readJson(file)
-    if (value === null) return emptySequence(sessionID)
+    if (value === undefined) return emptySequence(sessionID)
     const state = validateSequence(value, sessionID)
     if (!state) throw new GoalSequenceIntegrityError(file, "invalid_state", "stored sequence shape or session binding is invalid")
     return state
@@ -153,6 +153,7 @@ export class GoalSequenceStore {
         budget: { ...(input.budget ?? {}) },
         createdAt: input.now ?? Date.now(),
       }
+      if (!validQueuedGoal(item)) throw new GoalSequenceIntegrityError(this.fileFor(sessionID),"invalid_state","refused to publish an invalid queued Goal contract")
       const sequence = nextSequence(state, [...state.items, item], input.now)
       await writeAtomic(this.directory, this.fileFor(sessionID), sequence)
       return { item, sequence }

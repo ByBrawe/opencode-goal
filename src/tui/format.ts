@@ -41,7 +41,7 @@ function safeReadJson(root: string, file: string): ReadResult {
     }
     const raw = readFileSync(target)
     if (raw.byteLength > MAX_PANEL_SHARD_BYTES) return { state: "invalid" }
-    return { state: "valid", value: JSON.parse(raw.toString("utf8")) }
+    return { state: "valid", value: JSON.parse(new TextDecoder("utf-8",{fatal:true,ignoreBOM:false}).decode(raw)) }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" }
     return { state: "invalid" }

@@ -124,7 +124,7 @@ export function formatGoalDoctor(report: GoalStorageDiagnosticReport): string {
   const queue = report.queue.state === "missing"
     ? "missing"
     : report.queue.state === "valid"
-      ? `valid (${report.queue.count} pending; generation ${report.queue.generation})`
+      ? `valid (${report.queue.count} pending; generation ${report.queue.generation}${report.queue.activationPending ? "; unresolved activation" : ""})`
       : `INVALID (${report.queue.issue.kind})`
   const lease = report.lease.state === "free" ? "not observed"
     : report.lease.state === "held" ? `recorded owner PID ${report.lease.pid} (liveness unverified)` : "unavailable or invalid"

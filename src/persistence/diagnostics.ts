@@ -8,9 +8,9 @@ import {
   GoalSequenceStore,
   type GoalSequenceIntegrityKind,
 } from "./sequence-store.js"
-import { assertGoalStoragePathSafe, GoalStore, GoalStoreIntegrityError, type GoalStoreIntegrityKind } from "./store.js"
+import { assertGoalStoragePathSafe, readGoalStorageText, GoalStore, GoalStoreIntegrityError, type GoalStoreIntegrityKind } from "./store.js"
 
-export type GoalStorageDiagnosticKind = GoalStoreIntegrityKind | GoalSequenceIntegrityKind | "lock_held" | "lock_corrupt" | "lock_unavailable" | "companion_blocked"
+export type GoalStorageDiagnosticKind = GoalStoreIntegrityKind | GoalSequenceIntegrityKind | "lock_held" | "lock_corrupt" | "lock_unavailable" | "companion_blocked" | "storage_unavailable" | "activation_pending"
 
 export interface GoalStorageDiagnosticIssue {
   scope: "live" | "archive" | "queue" | "lease" | "companion"
@@ -25,7 +25,7 @@ export interface GoalStorageDiagnosticReport {
   archives: { state: "valid"; count: number } | { state: "invalid"; issue: GoalStorageDiagnosticIssue }
   queue:
     | { state: "missing" }
-    | { state: "valid"; count: number; generation: number }
+    | { state: "valid"; count: number; generation: number; activationPending?: boolean }
     | { state: "invalid"; issue: GoalStorageDiagnosticIssue }
   lease:
     | { state: "free" }
@@ -54,6 +54,24 @@ function diagnosticIssue(
     file: relativeFile(directory, error.file),
     detail,
   }
+}
+
+// Read-only diagnostic deadlines do not cancel an already issued filesystem
+// operation. They prevent a stalled section from hiding other observations.
+async function observeStorage<T>(read: () => Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      Promise.resolve().then(read),
+      new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error("Storage observation timed out")),3000)}),
+    ])
+  } finally {if(timer!==undefined)clearTimeout(timer)}
+}
+
+function storageIssue(directory: string, scope: GoalStorageDiagnosticIssue["scope"], file: string, error: unknown): GoalStorageDiagnosticIssue {
+  if(error instanceof GoalStoreIntegrityError || error instanceof GoalSequenceIntegrityError) return diagnosticIssue(directory,scope,error)
+  const detail=(error instanceof Error?error.message:String(error)).replace(/[\u0000-\u001f\u007f-\u009f]/g," ").slice(0,400)
+  return {scope,kind:"storage_unavailable",file:relativeFile(directory,file),detail:detail+"; no files were modified."}
 }
 
 async function fileExistsSafe(directory: string, file: string): Promise<boolean> {
@@ -98,65 +116,49 @@ async function diagnoseSessionLease(
 export async function diagnoseGoalStorage(directory: string, sessionID: string): Promise<GoalStorageDiagnosticReport> {
   const store = new GoalStore(directory)
   const sequences = new GoalSequenceStore(directory)
-  const issues: GoalStorageDiagnosticIssue[] = []
-
-  let live: GoalStorageDiagnosticReport["live"]
-  try {
-    const goal = await store.load(sessionID)
-    live = goal ? { state: "valid", goal } : { state: "missing" }
-  } catch (error) {
-    if (!(error instanceof GoalStoreIntegrityError)) throw error
-    const issue = diagnosticIssue(directory, "live", error)
-    issues.push(issue)
-    live = { state: "invalid", issue }
+  // Independent, read-only observations: one inaccessible shard cannot
+  // suppress the lease, companion or other storage diagnostics.
+  const readLive=async ():Promise<GoalStorageDiagnosticReport["live"]>=>{
+    try {
+      const goal=await observeStorage(()=>store.load(sessionID))
+      return goal?{state:"valid",goal}:{state:"missing"}
+    } catch(error) {return {state:"invalid",issue:storageIssue(directory,"live",store.fileFor(sessionID),error)}}
   }
-
-  let archives: GoalStorageDiagnosticReport["archives"]
-  try {
-    const records = await store.history(sessionID, Number.MAX_SAFE_INTEGER)
-    archives = { state: "valid", count: records.length }
-  } catch (error) {
-    if (!(error instanceof GoalStoreIntegrityError)) throw error
-    const issue = diagnosticIssue(directory, "archive", error)
-    issues.push(issue)
-    archives = { state: "invalid", issue }
+  const readArchives=async ():Promise<GoalStorageDiagnosticReport["archives"]>=>{
+    try {
+      const records=await observeStorage(()=>store.history(sessionID,Number.MAX_SAFE_INTEGER))
+      return {state:"valid",count:records.length}
+    } catch(error) {return {state:"invalid",issue:storageIssue(directory,"archive",store.historyRootFor(sessionID),error)}}
   }
-
-  let queue: GoalStorageDiagnosticReport["queue"]
-  try {
-    const file = sequences.fileFor(sessionID)
-    if (!(await fileExistsSafe(directory, file))) {
-      queue = { state: "missing" }
-    } else {
-      const sequence = await sequences.load(sessionID)
-      queue = { state: "valid", count: sequence.items.length, generation: sequence.generation }
-    }
-  } catch (error) {
-    if (!(error instanceof GoalStoreIntegrityError) && !(error instanceof GoalSequenceIntegrityError)) throw error
-    const issue = diagnosticIssue(directory, "queue", error)
-    issues.push(issue)
-    queue = { state: "invalid", issue }
+  const readQueue=async ():Promise<GoalStorageDiagnosticReport["queue"]>=>{
+    const file=sequences.fileFor(sessionID)
+    try {
+      return await observeStorage(async ()=>{
+        if(!await fileExistsSafe(directory,file))return {state:"missing"} as const
+        const sequence=await sequences.load(sessionID)
+        return {state:"valid",count:sequence.items.length,generation:sequence.generation,activationPending:sequence.items.some(item=>item.activating)} as const
+      })
+    } catch(error) {return {state:"invalid",issue:storageIssue(directory,"queue",file,error)}}
   }
-
-  let lease: GoalStorageDiagnosticReport["lease"]
-  try {
-    lease = await diagnoseSessionLease(directory, store, sessionID)
-  } catch (error) {
-    if (!(error instanceof GoalStoreIntegrityError)) throw error
-    const issue = diagnosticIssue(directory, "lease", error)
-    issues.push(issue)
-    lease = { state: "invalid", issue }
+  const readLease=async ():Promise<GoalStorageDiagnosticReport["lease"]>=>{
+    try {return await diagnoseSessionLease(directory,store,sessionID)}
+    catch(error) {return {state:"invalid",issue:storageIssue(directory,"lease",store.lockFileFor(sessionID),error)}}
   }
-  if (lease.state === "held" || (lease.state === "invalid" && !issues.includes(lease.issue))) issues.push(lease.issue)
-
-  const peerReason=await persistedLoopReservation(directory,sessionID)
-  const loopReservation: NonNullable<GoalStorageDiagnosticReport["loopReservation"]> = peerReason
-    ? {state:"blocked",detail:peerReason} : {state:"clear"}
-  if (peerReason) issues.push({
-    scope:"companion",kind:"companion_blocked",file:".opencode/opencode-loop",
-    detail:peerReason+" No companion files were modified.",
+  const [live,archives,queue,lease,peerReason]=await Promise.all([
+    readLive(),readArchives(),readQueue(),readLease(),persistedLoopReservation(directory,sessionID)
+  ])
+  const issues:GoalStorageDiagnosticIssue[]=[]
+  for(const section of [live,archives,queue,lease]) {
+    if(section.state==="invalid" || section.state==="held")issues.push(section.issue)
+  }
+  if(queue.state==="valid" && queue.activationPending)issues.push({
+    scope:"queue",kind:"activation_pending",file:relativeFile(directory,sequences.fileFor(sessionID)),
+    detail:"Queue activation checkpoint remains unresolved. Use next to recover or remove/clear the queued entry; do not prune the history first."
   })
-  return { sessionID, live, archives, queue, lease, loopReservation, issues }
+  const loopReservation: NonNullable<GoalStorageDiagnosticReport["loopReservation"]>=peerReason
+    ?{state:"blocked",detail:peerReason}:{state:"clear"}
+  if(peerReason)issues.push({scope:"companion",kind:"companion_blocked",file:".opencode/opencode-loop",detail:peerReason+" No companion files were modified."})
+  return {sessionID,live,archives,queue,lease,loopReservation,issues}
 }
 
 export async function scanRecoverableGoalStates(directory: string): Promise<GoalState[]> {
@@ -178,10 +180,9 @@ export async function scanRecoverableGoalStates(directory: string): Promise<Goal
     let raw: string
     try {
       await assertGoalStoragePathSafe(store.directory, file)
-      raw = await fs.readFile(file, "utf8")
+      raw = await readGoalStorageText(file)
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
-      if (error instanceof GoalStoreIntegrityError) continue
+      if (error instanceof GoalStoreIntegrityError || ["ENOENT","EACCES","EPERM","EBUSY","EIO","EISDIR","ENOTDIR"].includes(String((error as NodeJS.ErrnoException)?.code))) continue
       throw error
     }
 
@@ -200,7 +201,7 @@ export async function scanRecoverableGoalStates(directory: string): Promise<Goal
       const goal = await store.load(sessionID)
       if (goal) states.push(goal)
     } catch (error) {
-      if (error instanceof GoalStoreIntegrityError) continue
+      if (error instanceof GoalStoreIntegrityError || ["ENOENT","EACCES","EPERM","EBUSY","EIO","EISDIR","ENOTDIR"].includes(String((error as NodeJS.ErrnoException)?.code))) continue
       throw error
     }
   }

@@ -16,7 +16,6 @@ type TransientListener = (sessionID: string, error: unknown) => void
 
 const INFRA_EVENT_MARKER = "__opencodeGoalInfrastructureRecovery"
 const DEFAULT_RETRY_POLL_MS = 5_000
-const DEFAULT_RETRY_WATCHDOG_MS = 2 * 60_000
 const MAX_PERSIST_RETRIES = 4
 const CORE_CLEANUP_POLL_MS = 10
 const CORE_CLEANUP_POLLS = 30
@@ -111,12 +110,12 @@ export function installGoalInfrastructureRecovery(
 ): void {
   const store = new GoalStore(input.directory)
   const timers = new Map<string, ReturnType<typeof setTimeout>>()
-  const retrySeenAt = new Map<string, number>()
   const completionWins = new Set<string>()
   const retryBaseMs = options.retryBaseMs
   const retryMaxMs = options.retryMaxMs
   const retryPollMs = Math.max(10, Number(options.retryPollMs) || DEFAULT_RETRY_POLL_MS)
-  const retryWatchdogMs = Math.max(retryPollMs, Number(options.retryWatchdogMs) || DEFAULT_RETRY_WATCHDOG_MS)
+  // Keep the historical retryWatchdogMs option accepted, but do not abort
+  // an entire host session from a session-level retry observation.
 
   function cancelTimer(sessionID: string) {
     const timer = timers.get(sessionID)
@@ -124,122 +123,108 @@ export function installGoalInfrastructureRecovery(
     timers.delete(sessionID)
   }
 
-  function armTimer(sessionID: string, delayMs: number) {
+  function armTimer(sessionID: string, delayMs: number, failures = 0) {
     cancelTimer(sessionID)
     if (completionWins.has(sessionID)) return
     const timer = setTimeout(() => {
-      void wake(sessionID).catch(() => cancelTimer(sessionID))
-    }, Math.max(0, delayMs))
+      if (timers.get(sessionID) !== timer) return
+      void wake(sessionID, timer, failures)
+    }, Math.min(2_147_483_647, Math.max(0, delayMs)))
     ;(timer as any).unref?.()
     timers.set(sessionID, timer)
   }
 
-  async function liveSessionStatus(sessionID: string): Promise<string | undefined> {
+  async function liveSessionStatus(sessionID: string): Promise<string> {
     const status = input.client?.session?.status
-    if (typeof status !== "function") return undefined
-    let attempted = false
+    if (typeof status !== "function") return "unknown"
     for (const args of [{ query: { directory: input.directory } }, {}]) {
-      attempted = true
+      let timer: ReturnType<typeof setTimeout> | undefined
       try {
-        const raw = await status.call(input.client.session, args)
+        const raw = await Promise.race([
+          Promise.resolve().then(() => status.call(input.client.session, args)),
+          new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error("Goal host status timed out")),5000)}),
+        ])
+        if (raw?.error || raw?.data?.error || raw===false || raw?.data===false) continue
         const data = raw && typeof raw === "object" && "data" in raw ? raw.data : raw
         if (!data || typeof data !== "object" || Array.isArray(data)) continue
         const entry = (data as Record<string, any>)[sessionID]
+        // V1 omits idle sessions from its status map. A malformed present
+        // status is unknown, not evidence of an idle boundary.
+        if (!Object.hasOwn(data,sessionID)) return "idle"
         const type = entry && typeof entry === "object" ? entry.type : undefined
-        return typeof type === "string" ? type : "idle"
+        if (["idle","busy","retry"].includes(type)) return type
       } catch {
-        // Same outage can make status unreadable; unknown never authorizes dispatch.
-      }
+        // Unknown never authorizes dispatch.
+      } finally { if (timer!==undefined) clearTimeout(timer) }
     }
-    return attempted ? "unknown" : undefined
+    return "unknown"
   }
 
-  async function abortRetryingGoalTurn(sessionID: string): Promise<void> {
-    if (typeof input.client?.session?.abort !== "function") return
-    try {
-      await input.client.session.abort({ path: { id: sessionID } })
-    } catch {
-      // Host may already have released the failed turn.
-    }
+  function sameRecoveryWindow(latest: GoalState | null, expected: GoalState): boolean {
+    const a=latest?.infrastructureRecovery, b=expected.infrastructureRecovery
+    return Boolean(latest && latest.status==="active" && latest.id===expected.id &&
+      latest.revision===expected.revision && latest.sessionID===expected.sessionID &&
+      a && b && a.kind===b.kind && a.startedAt===b.startedAt &&
+      a.attempt===b.attempt && a.nextRetryAt===b.nextRetryAt && a.nextRetryAt>0)
   }
 
   async function schedule(sessionID: string): Promise<void> {
+    // Reserve a token before loading. A concurrent schedule/cancel owns
+    // the next decision; this older load must not replace its timer.
     cancelTimer(sessionID)
     if (completionWins.has(sessionID)) return
-    const goal = await store.load(sessionID)
-    if (!goal || !isInfrastructureWaiting(goal)) return
-    armTimer(sessionID, goal.infrastructureRecovery!.nextRetryAt - Date.now())
+    const token=setTimeout(()=>{},2_147_483_647)
+    ;(token as any).unref?.()
+    timers.set(sessionID,token)
+    try {
+      const goal=await store.load(sessionID)
+      if (timers.get(sessionID)!==token || completionWins.has(sessionID) || !goal || !isInfrastructureWaiting(goal)) return
+      armTimer(sessionID,goal.infrastructureRecovery!.nextRetryAt-Date.now())
+    } finally {
+      if(timers.get(sessionID)===token)cancelTimer(sessionID)
+    }
   }
 
-  async function postponeWhileHostOwnsSession(sessionID: string, goal: GoalState): Promise<boolean> {
-    if (completionWins.has(sessionID)) return true
-    const live = await liveSessionStatus(sessionID)
-    if (completionWins.has(sessionID)) return true
-    if (live !== "retry" && live !== "busy" && live !== "unknown") {
-      retrySeenAt.delete(sessionID)
-      return false
-    }
-
-    const now = Date.now()
-    if (live === "retry") {
-      const since = retrySeenAt.get(sessionID) ?? now
-      retrySeenAt.set(sessionID, since)
-      if (now - since >= retryWatchdogMs) {
-        await abortRetryingGoalTurn(sessionID)
-        retrySeenAt.delete(sessionID)
-        const recovery = goal.infrastructureRecovery
-        if (!recovery) return true
-        const result = await mutateGoal(store, sessionID, (latest) => {
-          if (latest.status !== "active" || !latest.infrastructureRecovery) return null
-          if (latest.infrastructureRecovery.kind !== recovery.kind) return null
-          return {
-            ...latest,
-            infrastructureRecovery: { ...latest.infrastructureRecovery, nextRetryAt: now + retryPollMs },
-            updatedAt: now,
-          }
-        })
-        if (result?.goal.status === "active" && result.goal.infrastructureRecovery?.nextRetryAt) await schedule(sessionID)
-        return true
+  async function wake(sessionID: string, timer: ReturnType<typeof setTimeout>, failures: number): Promise<void> {
+    const current=()=>timers.get(sessionID)===timer&&!completionWins.has(sessionID)
+    if (!current()) return
+    try {
+      const goal=await store.load(sessionID)
+      if (!current() || !goal || !isInfrastructureWaiting(goal)) return
+      const now=Date.now()
+      if(goal.infrastructureRecovery!.nextRetryAt>now) {
+        armTimer(sessionID,goal.infrastructureRecovery!.nextRetryAt-now)
+        return
       }
-    } else if (live === "busy") {
-      // Busy means an actual host/user/model turn owns the session. Never use
-      // the retry watchdog to abort it; simply keep polling until idle/completed.
-      retrySeenAt.delete(sessionID)
+      const live=await liveSessionStatus(sessionID)
+      if(!current())return
+      if(live!=="idle") {
+        // Never abort a user/host retry based solely on session-level status.
+        armTimer(sessionID,retryPollMs)
+        return
+      }
+      const hook=hooks.event
+      if(typeof hook!=="function")return
+      const result=await mutateGoal(store,sessionID,latest=>{
+        if(!current()||!sameRecoveryWindow(latest,goal))return null
+        return markInfrastructureRecoveryDispatched(latest,now)
+      })
+      // Only the writer that consumed this positive retry window may emit
+      // the synthetic idle event. A concurrent writer's zero is not ours.
+      if(!current()||!result?.wrote)return
+      const latest=await store.load(sessionID)
+      if(!current()||!latest||latest.status!=="active"||latest.id!==goal.id||
+         latest.revision!==goal.revision||latest.infrastructureRecovery?.kind!==goal.infrastructureRecovery?.kind||
+         latest.infrastructureRecovery?.startedAt!==goal.infrastructureRecovery?.startedAt||
+         latest.infrastructureRecovery?.attempt!==goal.infrastructureRecovery?.attempt||
+         latest.infrastructureRecovery?.nextRetryAt!==0)return
+      await hook({event:{type:"session.idle",properties:{sessionID,[INFRA_EVENT_MARKER]:true}}})
+    } catch {
+      // Retry observations only. A consumed marker cannot replay on wake.
+      if(current()&&failures<6)armTimer(sessionID,retryPollMs,failures+1)
+    } finally {
+      if(timers.get(sessionID)===timer)cancelTimer(sessionID)
     }
-
-    armTimer(sessionID, retryPollMs)
-    return true
-  }
-
-  async function wake(sessionID: string): Promise<void> {
-    cancelTimer(sessionID)
-    if (completionWins.has(sessionID)) return
-    let goal = await store.load(sessionID)
-    if (completionWins.has(sessionID) || !goal || !isInfrastructureWaiting(goal)) return
-    const now = Date.now()
-    if (goal.infrastructureRecovery!.nextRetryAt > now) {
-      await schedule(sessionID)
-      return
-    }
-    if (await postponeWhileHostOwnsSession(sessionID, goal)) return
-    if (completionWins.has(sessionID)) return
-
-    const result = await mutateGoal(store, sessionID, (latest) => {
-      if (latest.status !== "active" || !latest.infrastructureRecovery) return null
-      if (latest.infrastructureRecovery.kind !== goal.infrastructureRecovery?.kind) return null
-      if (latest.infrastructureRecovery.nextRetryAt > now) return null
-      return markInfrastructureRecoveryDispatched(latest, now)
-    })
-    if (completionWins.has(sessionID)) return
-    if (!result || result.goal.status !== "active" || result.goal.infrastructureRecovery?.nextRetryAt !== 0) return
-    const hook = hooks.event
-    if (typeof hook !== "function") return
-    await hook({
-      event: {
-        type: "session.idle",
-        properties: { sessionID, [INFRA_EVENT_MARKER]: true },
-      },
-    })
   }
 
   async function enter(
@@ -272,7 +257,6 @@ export function installGoalInfrastructureRecovery(
 
   async function clearRecoveryAfterAssistantCompletion(sessionID: string): Promise<void> {
     cancelTimer(sessionID)
-    retrySeenAt.delete(sessionID)
     for (let attempt = 0; attempt < MAX_PERSIST_RETRIES; attempt += 1) {
       const goal = await store.load(sessionID)
       if (!goal || goal.status !== "active" || !goal.infrastructureRecovery) return
@@ -358,17 +342,13 @@ export function installGoalInfrastructureRecovery(
       if (sessionID && completionEvent) {
         completionWins.add(sessionID)
         cancelTimer(sessionID)
-        retrySeenAt.delete(sessionID)
       }
 
       try {
         if (sessionID && type === "session.status") {
           const status = eventStatusType(eventInput)
           if (status === "retry") {
-            retrySeenAt.set(sessionID, retrySeenAt.get(sessionID) ?? Date.now())
             await ensureProviderRetryRecovery(sessionID)
-          } else if (status === "idle" || status === "busy") {
-            retrySeenAt.delete(sessionID)
           }
         }
 
@@ -380,7 +360,6 @@ export function installGoalInfrastructureRecovery(
         }
 
         if (sessionID && type === "session.idle" && !marked) {
-          retrySeenAt.delete(sessionID)
           const goal = await store.load(sessionID)
           if (goal && isInfrastructureWaiting(goal)) {
             await schedule(sessionID)
@@ -388,7 +367,6 @@ export function installGoalInfrastructureRecovery(
           }
         }
 
-        if (sessionID && type === "session.idle") retrySeenAt.delete(sessionID)
         await originalEvent(eventInput)
 
         if (sessionID && type === "session.idle" && !marked) {
@@ -400,7 +378,6 @@ export function installGoalInfrastructureRecovery(
 
         if (sessionID && type === "session.deleted") {
           cancelTimer(sessionID)
-          retrySeenAt.delete(sessionID)
         }
       } finally {
         if (sessionID && completionEvent) completionWins.delete(sessionID)

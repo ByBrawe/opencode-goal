@@ -1462,6 +1462,7 @@ export const OpenCode2GoalsExperimental = {
     function revokeEventAuthority() {
       if (runtime.authorityLost) return
       runtime.authorityLost = true
+      directPreparationByRuntime.get(runtime)?.clear()
       seenLifecycleEvents.clear()
       semanticVerifier.revoke()
       runtime.capabilities.clear()
@@ -1800,7 +1801,7 @@ export const OpenCode2GoalsExperimental = {
       source: OpenCode2GoalContinuationSource,
     ) => {
       if (lifecycleAbort.signal.aborted || !autonomousEnabled || autonomousDispatching.has(sessionID) || typeof ctx.session.prompt !== "function") return
-      if (source === "recovery" && (runtime.activeExecutionGenerationBySession.has(sessionID) || handoffDispatching.has(sessionID))) return
+      if (source === "recovery" && (runtime.activeExecutionGenerationBySession.has(sessionID) || handoffDispatching.has(sessionID) || directPreparationByRuntime.get(runtime)?.has(sessionID))) return
 
       // Claim before the first await: concurrent triggers must not both
       // pass the guard while resolving the same persisted Goal.
@@ -1813,7 +1814,7 @@ export const OpenCode2GoalsExperimental = {
       const steeringEpoch = workTools.currentSteeringEpoch(sessionID)
       const superseded = () => lifecycleAbort.signal.aborted
         || autonomousDispatching.get(sessionID) !== dispatchOwner
-        || (source === "recovery" && (runtime.activeExecutionGenerationBySession.has(sessionID) || handoffDispatching.has(sessionID)))
+        || (source === "recovery" && (runtime.activeExecutionGenerationBySession.has(sessionID) || handoffDispatching.has(sessionID) || directPreparationByRuntime.get(runtime)?.has(sessionID)))
         || currentExecutionGeneration(runtime, sessionID) !== generation
         || workTools.currentSteeringEpoch(sessionID) !== steeringEpoch
       let messageID = ""
@@ -2355,6 +2356,7 @@ export const OpenCode2GoalsExperimental = {
 
     function hostRetryBusy(sessionID: string): boolean {
       return runtime.activeExecutionGenerationBySession.has(sessionID) ||
+        directPreparationByRuntime.get(runtime)?.has(sessionID) === true ||
         backgroundPending.has(sessionID) || autonomousDispatching.has(sessionID) || handoffDispatching.has(sessionID)
     }
 

@@ -246,8 +246,9 @@ export function resumeGoal(goal: GoalState, now = Date.now()): GoalState {
     emptyTurnCount: _emptyTurnCount,
     lastEmptyTurnAt: _lastEmptyTurnAt,
     skipNextStallCheck: _skipNextStallCheck,
+    infrastructureRecovery: _infrastructureRecovery,
     ...rest
   } = goal
   return { ...rest, status: "active", stalledTurns: 0, observedProgressRevision: goal.progressRevision,
-    ...(goal.status!=="active" ? {activeSince:now} : {}), updatedAt: now }
+    ...(goal.status!=="active" || goal.infrastructureRecovery ? {activeSince:now} : {}), updatedAt: now }
 }

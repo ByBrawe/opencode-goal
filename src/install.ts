@@ -62,7 +62,9 @@ let nativeGoalCommandMode = true
 
 function runLegacy(targetConfigDir: string, args = installerArgs, inherit = true) {
   const result = spawnSync(process.execPath, [legacyInstaller, ...args], {
-    cwd: packageRoot,
+    // Resolve relative config overrides in the caller's working directory.
+    // The child locates its own package via import.meta.url.
+    cwd: process.cwd(),
     env: {
       ...process.env,
       OPENCODE_CONFIG_DIR: targetConfigDir,

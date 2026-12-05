@@ -16,7 +16,7 @@ If you are looking for an **OpenCode autonomous agent**, **persistent goal mode*
 
 **Command names:** On OpenCode **2.x**, our plugin uses **`/goalx`**. OpenCode's built-in **`/goal`** stays separate and is not overridden. OpenCode **1.x** retains the existing `/goal` command and managed `commands/goal.md` bridge. The npm package, GitHub repository and all persisted Goal contracts/evidence remain unchanged. **The `/goalx` command is included in the published 1.3.50 package.** Until independent session ownership is verified end to end, do not run both autonomous Goal engines in the same session.
 
-**OpenCode 2.4 / OpenTUI note:** Unreleased `main` permits optional OpenTUI 0.8.x and 0.9.x peers in addition to the older 0.5–0.7 range. OpenCode 2.4.1 ships matching OpenTUI 0.9.4 and Solid 1.9.17. Use the host's matching renderer versions; the 0.8/0.9 runtime and current host lifecycle still require manual verification. The npm 1.3.50 package has not been replaced. GitHub Actions remain disabled. See [manual release checks](RELEASING.md).
+**OpenCode 2.4 / OpenTUI note:** Unreleased `main` declares optional OpenTUI peers `>=0.8.0 <0.10`; the older 0.5–0.7 range belongs to previous releases, not the current manifest. OpenCode 2.4.1 ships matching OpenTUI 0.9.4 and Solid 1.9.17. Use the host's matching renderer versions; the 0.8/0.9 runtime and current host lifecycle still require manual verification. The npm 1.3.50 package has not been replaced. GitHub Actions remain disabled. See [manual release checks](RELEASING.md).
 
 ## Install or update
 
@@ -458,7 +458,9 @@ opencode-goal --uninstall
 npm uninstall -g @bybrawe/opencode-goal
 ```
 
-The uninstaller checks the standard global JSON/JSONC files and, when set, the exact file in `OPENCODE_CONFIG`. It does **not** traverse project folders or remove a different host\'s settings. If you still see the third-party Goal after a restart, inspect the project\'s `opencode.json(c)` and `.opencode/plugins/` or rerun with the exact custom config directory via `OPENCODE_CONFIG_DIR`. OpenCode 2.2.x has a separate built-in `/goalx`, which may remain visible after uninstalling this package.\n\nProject Goal state is intentionally **not deleted** during uninstall:
+The uninstaller checks the standard global JSON/JSONC files and, when set, the exact file in `OPENCODE_CONFIG`. It does **not** traverse project folders or remove a different host\'s settings. If you still see the third-party Goal after a restart, inspect the project\'s `opencode.json(c)` and `.opencode/plugins/` or rerun with the exact custom config directory via `OPENCODE_CONFIG_DIR`. OpenCode 2.2.x has a separate built-in `/goal`, which may remain visible after uninstalling this package.
+
+Project Goal state is intentionally **not deleted** during uninstall:
 
 ```text
 .opencode/goals/

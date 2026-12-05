@@ -1,13 +1,37 @@
 # Native OpenCode 2 installation and CLI migration
 
-This describes source/main changes, not a new npm release. The joint migration
-plan in OPENCODE2-MIGRATION.md still has runtime, parity and release audit work.
+The documented published baseline is GoalX 1.3.50 and, optionally, Loop 0.6.10. Current main is unreleased and targets SDK 2.4.4; do not infer that the published package includes those changes. The [manual release checks](../RELEASING.md) and actual host tests remain necessary.
+
+## Install, update and verify
+
+For an existing V2 installation, use the package's own installer:
+
+```sh
+npx -y @bybrawe/opencode-goal@1.3.50
+npx -y @bybrawe/opencode-goal@latest --version
+# Update intentionally to the current published release:
+npx -y @bybrawe/opencode-goal@latest
+```
+
+A minimal native registration for the pinned release is:
+
+```json
+{"plugins": ["@bybrawe/opencode-goal@1.3.50"]}
+```
+
+Merge this entry into your existing config, never replace unrelated settings. Fully restart the actual OpenCode backend, then invoke the host's native command selector:
+
+```text
+/goalx status
+/goalx doctor
+/goalx audit
+```
+
+The extension is **/goalx on OpenCode 2**; the built-in /goal belongs to OpenCode. On V1, this package retains the managed /goal bridge. To remove only this extension, use its own installer with `--uninstall`. Project Goal history is preserved.
 
 ## Goal installer
 
-Installation defaults to the native `plugins` configuration and the plugin's
-native `/goal` command. No OpenCode executable is launched to guess a dialect
-from PATH. This also works before the host has been installed.
+On current main, a new configuration defaults to native `plugins` and the plugin's `/goalx` command. An existing unambiguous V1 `plugin` or V2 `plugins` configuration is preserved. If both dialects are present, select the target explicitly. This config-dialect selection is an unreleased main behavior until published. No OpenCode executable is launched to guess a dialect from PATH.
 
 - `opencode-goal --native-v2` explicitly selects V2.
 - `opencode-goal --legacy-v1` explicitly selects the V1 configuration and its
@@ -39,7 +63,7 @@ adapter:
 {
   "plugins": [
     {
-      "package": "@bybrawe/opencode-goal",
+      "package": "@bybrawe/opencode-goal@1.3.50",
       "options": {
         "verifierTimeoutMs": 420000,
         "verifierModel": "anthropic/claude-haiku-4-5"
@@ -65,16 +89,21 @@ A timed-out primary verification receives one bounded automatic retry of at most
 `session.execution.failed` event for the verifier child, Goal surfaces that
 failure reason immediately instead of waiting for the generic verifier deadline.
 
-## Combined installation
+## Independent Goal and Loop ownership
 
-Loop supplies its chosen dialect to the Goal companion, including when an older
-Goal package is still the published latest version. A native Loop install cannot
-accidentally select a V1 Goal bridge because an old binary appears first on PATH.
-`--legacy-v1 --with-goals` selects V1 for both installers.
+Loop 0.6.10 and GoalX 1.3.50 are independently installed and removed. Do not use the retired `--with-goals` or `--with-loop-goals` Loop installer options. Loop's `--without-loop-goals` alias only cleans recognized old Loop bridge files; it does not manage GoalX.
 
-Loop's `--without-loop-goals` cleanup removes packaged/recognized bridge files,
-not arbitrary user-authored files with the same names. Loop uninstall leaves the
-Goal companion and project Goal state intact.
+Do not run native OpenCode /goal, third-party /goalx and prompt-producing /loop as competing autonomous owners of a session. Use separate sessions. A paused or unresolved admission may still reserve a session. Uncertain ownership is not a license to start a second runner, and a shared filesystem lease does not make all host APIs atomic.
+
+## Native controls, permissions and recovery
+
+Invoke /goalx commands using the actual host command mechanism. A slash command quoted or printed by a model is not a privileged invocation. Ordinary foreground chat is not an owned autonomous turn and must not automatically gain completion/control tools. A narrow explicit resume message may be recognized when a Goal is paused; that is not blanket permission for arbitrary chat or active-quiet wake messages to acquire lifecycle authority.
+
+Do not bypass the host's tool/permission policy or edit Goal JSON to manufacture a successful completion. If tools are missing after a restart ([#269](https://github.com/ByBrawe/opencode-goal/issues/269)) or after an ordinary continuation ([#271](https://github.com/ByBrawe/opencode-goal/issues/271)), inspect /goalx status, /goalx doctor and /goalx audit in the original session. Check the actual owner, pending native inbox and history. Use /goalx resume for an eligible paused Goal. If there is no safe recovery, stop the relevant host, preserve the project state and report the session/host version and diagnostics. Only start fresh in a separate session after resolving or explicitly leaving the old owner isolated. A fresh session is a historical workaround, not a guarantee of safe automatic reattachment.
+
+Before migration or recovery, fully stop relevant writers and back up `.opencode/goals/`, `.opencode/goal-sequences/` and related project state. Never delete a live lock or manually mark a Goal completed to work around a stalled session.
+
+If Windows Desktop lacks the native slash command but CLI TUI lists it, compare the actual Desktop-connected backend and project directory using the [read-only diagnostic guide](https://github.com/ByBrawe/opencode-loop/blob/main/docs/OPENCODE2-DESKTOP-WINDOWS.md) ([Loop #169](https://github.com/ByBrawe/opencode-loop/issues/169)). TUI sidebar registration is not evidence of Desktop/Web GUI parity.
 
 ## Native Loop daemon
 
@@ -94,18 +123,11 @@ before restarting the daemon. Legacy retry behavior stays on the explicit V1
 path. Pulse-check never dispatches work; unavailable CLI telemetry is reported
 and it can fall back to persisted Goal timestamps.
 
-## Regression coverage
+## Verification and release scope
 
-Goal's `test/installer-native-mode.test.mjs` covers default/explicit modes,
-invalid targets, option preservation, custom commands and conflicting
-multi-config updates. Loop's `scripts/native-cli-test.mjs` is included in the
-existing daemon test suite. The joint installer test executes both actual
-installers through a local npm test driver without network package resolution.
-The native CI adds an exact OpenCode 2.0.18 daemon canary with a deterministic
-local provider: two turns, one newly created and pinned native session.
+Historical release tests are described in [1.3.50 release notes](releases/1.3.50.md). They do not establish current main compatibility. Automated CI workflows and package test/canary entrypoints have been retired. Check the intended source with `npm run release:check` locally; that checks types, clean build and package contents, not a real host.
 
-The real-host CLI canary and production tarball gates run in CI. Their job
-results, rather than the existence of the tests, establish compatibility.
+For each new SDK/host release, verify the exact host tag, public lifecycle, command/inbox, compaction and restart behavior, and matching OpenTUI/Solid versions. Current main declares optional OpenTUI peers >=0.8.0 <0.10; older peer support must not be inferred from 1.3.50's range. Windows Desktop, macOS, WSL, ARM64 and remote hosts still require explicit real-host evidence ([#277](https://github.com/ByBrawe/opencode-goal/issues/277), [#283](https://github.com/ByBrawe/opencode-goal/issues/283)). Do not claim the original stale-write or silent-stall report resolved merely because a source change or local module check passed. Record the actual host/version and exact source commit for every verified result.
 
 ## Official references
 

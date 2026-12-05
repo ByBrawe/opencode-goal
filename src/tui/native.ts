@@ -34,7 +34,7 @@ export function setupNativeGoalTui(context: GoalTuiContext): () => void {
         publish: setText,
       })
       const stop = context.data.listen(({ details }) => {
-        if (details.type === 'server.connected') { controller.invalidate(); return }
+        if (details.type === 'server.connected') { controller.reconnect(); return }
         const sessionID = details.data?.sessionID ?? details.data?.session?.id ?? (details.type === 'session.deleted' ? details.data?.id : undefined)
         if (sessionID) controller.invalidate(sessionID)
       })

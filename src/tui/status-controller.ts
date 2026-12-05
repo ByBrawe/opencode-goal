@@ -10,10 +10,26 @@ export function createGoalStatusController(options: { read: GoalStatusRead; publ
   let selected: { key: string; sessionID: string; location: GoalStatusLocation } | undefined
   let version = 0, closed = false, dirty = false
   let timer: ReturnType<typeof setTimeout> | undefined
+  let expedited = false
   let active: { version: number; abort: AbortController; task: Promise<void> } | undefined
-  const clear = () => { clearTimeout(timer); timer = undefined }
+  const clear = () => { clearTimeout(timer); timer = undefined; expedited = false }
   const show = (text: string) => { if (!closed) options.publish(text) }
   
+  function schedule(urgent = false): void {
+    if (closed || !selected) return
+    if (timer !== undefined) {
+      if (!urgent || expedited) return
+      clear()
+    }
+    expedited = urgent
+    timer = setTimeout(() => {
+      timer = undefined
+      expedited = false
+      void refresh()
+    }, urgent ? 100 : pollMs)
+    timer.unref?.()
+  }
+
   function refresh(): Promise<void> {
     if (closed || !selected) return Promise.resolve()
     if (active?.version === version) { dirty = true; return active.task }
@@ -48,8 +64,7 @@ export function createGoalStatusController(options: { read: GoalStatusRead; publ
         if (rejectAbort) abort.signal.removeEventListener('abort', rejectAbort)
         if (active?.version === generation) active = undefined
         if (!closed && generation === version) {
-          timer = setTimeout(() => { timer = undefined; void refresh() }, dirty ? 100 : pollMs)
-          timer.unref?.()
+          schedule(dirty)
           dirty = false
         }
       }
@@ -78,7 +93,19 @@ export function createGoalStatusController(options: { read: GoalStatusRead; publ
     if (!selected || (sessionID && sessionID !== selected.sessionID)) return
     // Busy streams cannot create a parallel RPC or reset request timeout.
     if (active?.version === version) { dirty = true; return }
-    if (!timer) { timer = setTimeout(() => { timer = undefined; void refresh() }, 100); timer.unref?.() }
+    schedule(true)
+  }
+
+  // A reconnect can reuse the same session/location but change the server.
+  // Reject old replies immediately; coalesce reconnect bursts into one read.
+  function reconnect(): void {
+    if (closed || !selected) return
+    version++
+    active?.abort.abort()
+    active = undefined
+    dirty = false
+    show('OpenCode Goals\nLoading server status...')
+    schedule(true)
   }
   function dispose() {
     if (closed) return
@@ -89,5 +116,5 @@ export function createGoalStatusController(options: { read: GoalStatusRead; publ
     active = undefined
     selected = undefined
   }
-  return { select, refresh, invalidate, dispose }
+  return { select, refresh, invalidate, reconnect, dispose }
 }

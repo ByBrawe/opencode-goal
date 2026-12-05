@@ -183,6 +183,15 @@ function assertGoalPromptAccepted(response: unknown): void {
   }
 }
 
+// Wrapped responses may expose both IDs. Do not authorize execution from
+// an envelope that disagrees about which user message was admitted.
+function goalPromptMessageID(response: unknown): string | undefined {
+  const outer = firstString(record(response)?.id)
+  const inner = firstString(nestedRecord(response, "data")?.id)
+  if (outer && inner && outer !== inner) throw new Error("Native Goal prompt returned conflicting message IDs")
+  return outer ?? inner
+}
+
 function positiveNumber(value: unknown): number | undefined {
   const number = Number(value)
   return Number.isFinite(number) && number > 0 ? number : undefined
@@ -261,8 +270,8 @@ function sessionIDFromEvent(event: unknown): string | undefined {
   )
 }
 
-// Bound read-only host queries without assuming that older hosts honor an
-// AbortSignal. A failed lookup is not permission to read or mutate a shard.
+// Bound host response waits without assuming older hosts honor AbortSignal.
+// A timeout never proves that an invoked mutation did not happen.
 async function withinGoalHostWait<T>(label: string, work: () => T | Promise<T>, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
@@ -745,6 +754,7 @@ export function observeOpenCode2AuthorityBoundary(
 
 function revokeCapability(runtime: OpenCode2DirectLifecycleRuntime, capability: OpenCode2DirectCapability): void {
   const key = directCapabilityKey(capability.sessionID, capability.messageID)
+  if (runtime.capabilities.get(key) !== capability) return
   runtime.capabilities.delete(key)
   if (runtime.armedBySession.get(capability.sessionID) === key) {
     runtime.armedBySession.delete(capability.sessionID)
@@ -1111,7 +1121,7 @@ export async function executeOpenCode2DirectGoalCommand(
     }
   }
 
-  const expectedGoal: ExpectedGoalIdentity = goal ? { id: goal.id, revision: goal.revision } : null
+  const expectedGoal: ExpectedGoalIdentity = goal ? { id: goal.id, revision: goal.revision, status: goal.status } : null
   await interruptBeforeDirectMutation(ctx, input.sessionID, parsed.action)
   const current = await loadDirectGoal(ctx, input.sessionID, directory)
   if (!matchesGoalIdentity(current, expectedGoal)) {
@@ -1136,9 +1146,13 @@ export async function executeOpenCode2DirectGoalCommand(
     },
     ...(input.delivery !== undefined ? { delivery: input.delivery } : {}),
   }
-  const admitted = await ctx.session.prompt({ ...promptInput, resume: false })
+  const admitted = await withinGoalHostWait("direct command admission", () => {
+    requireLifecycleAuthority(runtime)
+    if (currentExecutionGeneration(runtime, input.sessionID) !== admissionGeneration) throw new Error("Goal execution changed before command admission")
+    return ctx.session.prompt!({ ...promptInput, resume: false })
+  }, 30000)
   assertGoalPromptAccepted(admitted)
-  const messageID = firstString(record(admitted)?.id, nestedRecord(admitted, "data")?.id)
+  const messageID = goalPromptMessageID(admitted)
   if (!messageID) {
     throw new Error("OpenCode Goals V2 direct lifecycle did not receive a host user-message ID; no Goal state was changed.")
   }
@@ -1172,7 +1186,7 @@ export async function executeOpenCode2DirectGoalCommand(
   try {
     const resumed = await ctx.session.prompt({ ...promptInput, id: messageID, resume: true })
     assertGoalPromptAccepted(resumed)
-    const resumedMessageID = firstString(record(resumed)?.id, nestedRecord(resumed, "data")?.id)
+    const resumedMessageID = goalPromptMessageID(resumed)
     if (resumedMessageID && resumedMessageID !== messageID) {
       revokeCapability(runtime, capability)
       throw new Error("OpenCode Goals V2 direct lifecycle resumed with a different host user-message ID; no Goal state was changed.")
@@ -1784,7 +1798,7 @@ export const OpenCode2GoalsExperimental = {
           return ctx.session.prompt!({ ...promptInput, resume: false })
         }, 30000)
         assertGoalPromptAccepted(admitted)
-        messageID = firstString(record(admitted)?.id, nestedRecord(admitted, "data")?.id) ?? ""
+        messageID = goalPromptMessageID(admitted) ?? ""
         if (!messageID) throw new Error("OpenCode 2 did not return a host user-message ID for Goal continuation admission")
         if (superseded()) return
 
@@ -1815,7 +1829,7 @@ export const OpenCode2GoalsExperimental = {
             return ctx.session.prompt!({ ...promptInput, id: messageID, resume: true })
           }).then((resumed) => {
             assertGoalPromptAccepted(resumed)
-            const resumedMessageID = firstString(record(resumed)?.id, nestedRecord(resumed, "data")?.id)
+            const resumedMessageID = goalPromptMessageID(resumed)
             if (resumedMessageID && resumedMessageID !== messageID) {
               throw new Error("OpenCode 2 resumed Goal continuation with a different host user-message ID")
             }
@@ -1902,7 +1916,9 @@ export const OpenCode2GoalsExperimental = {
       if (handoff.phase !== "prepared") return target
 
       const activePreview = activateUnitHandoffTarget(target)
-      const admitted = await ctx.session.prompt({
+      const admitted = await withinGoalHostWait("handoff admission", () => {
+        if (lifecycleAbort.signal.aborted) throw new Error("Native Goal handoff is disposed")
+        return ctx.session.prompt!({
         sessionID: target.sessionID,
         id: messageID,
         text: continuationPrompt(activePreview),
@@ -1915,12 +1931,13 @@ export const OpenCode2GoalsExperimental = {
           opencode_goal_revision: target.revision,
           opencode_goal_unit_handoff: true,
         },
-      })
+        })
+      }, 30000)
       // An already-started admission may settle after unload. Preserve the
       // prepared record and inbox ID for a fresh instance; do not roll it back.
       if (lifecycleAbort.signal.aborted) throw new Error("Native Goal handoff is disposed")
       assertGoalPromptAccepted(admitted)
-      const admittedID = firstString(record(admitted)?.id, nestedRecord(admitted, "data")?.id)
+      const admittedID = goalPromptMessageID(admitted)
       if (admittedID !== messageID) {
         throw new Error("OpenCode 2 unit handoff admission did not confirm the exact host message ID")
       }
@@ -1989,22 +2006,22 @@ export const OpenCode2GoalsExperimental = {
             opencode_goal_unit_handoff: true,
           },
         })
-        if (lifecycleAbort.signal.aborted) return true
+        if (lifecycleAbort.signal.aborted || handoffDispatching.get(target.sessionID) !== dispatchOwner) return true
         assertGoalPromptAccepted(resumed)
-        const resumedID = firstString(record(resumed)?.id, nestedRecord(resumed, "data")?.id)
+        const resumedID = goalPromptMessageID(resumed)
         if (resumedID && resumedID !== messageID) {
           throw new Error("OpenCode 2 unit handoff resume returned a different host message ID")
         }
         // Host resume may race telemetry writes. Persist only the handoff
         // phase on the latest matching revision instead of overwriting usage.
         const result = await mutateGoal(store, target.sessionID, current => {
-          if (lifecycleAbort.signal.aborted || current.id !== target.id || current.revision !== target.revision
+          if (lifecycleAbort.signal.aborted || handoffDispatching.get(target.sessionID) !== dispatchOwner || current.id !== target.id || current.revision !== target.revision
             || unitHandoffMessageID(current) !== messageID || current.unitRotation?.handoff?.phase !== "dispatch_pending") return null
           return markUnitHandoffDispatched(current)
         })
         return Boolean(result?.wrote || result?.goal.unitRotation?.handoff?.phase === "dispatched")
       } catch {
-        forgetOpenCode2GoalPrompt(autonomousRuntime, target.sessionID, messageID)
+        if (handoffDispatching.get(target.sessionID) === dispatchOwner) forgetOpenCode2GoalPrompt(autonomousRuntime, target.sessionID, messageID)
         return false
       } finally {
         if (handoffDispatching.get(target.sessionID) === dispatchOwner) handoffDispatching.delete(target.sessionID)

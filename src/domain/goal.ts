@@ -118,6 +118,7 @@ export function createGoal(input: {
     progressRevision: 0,
     observedProgressRevision: 0,
     progressFingerprints: [],
+    revisionStartedAt: now,
     stalledTurns: 0,
     progressNotes: [],
     storageGeneration: 0,

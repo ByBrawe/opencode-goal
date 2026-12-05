@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { lstatSync, readFileSync, realpathSync } from "node:fs"
 import path from "node:path"
 import { translateCoreText } from "../i18n.js"
-import { describeGoalHealth } from "../runtime/health.js"
+import { currentHostProgress, describeGoalHealth } from "../runtime/health.js"
 
 function shard(value: string): string {
   return createHash("sha256").update(value).digest("hex").slice(0, 32)
@@ -93,6 +93,8 @@ function validGoal(value: unknown, sessionID: string): value is {
   completionMode?: "verified" | "continuous"
   revision?: number
   createdAt?: number
+  revisionStartedAt?: number
+  hostProgressObservation?: unknown
   updatedAt?: number
   stopReason?: string
   stalledTurns?: number
@@ -211,8 +213,8 @@ function formatGoalSidebarSnapshot(sessionID: string, {goalRead, sequenceRead}: 
       lines.push("plan not observed")
     }
 
-    const hostProgress = [...(goal.progressNotes ?? [])].reverse().find((item) => typeof item.summary === "string" && item.summary.startsWith("[host:"))
-    lines.push(`host progress ${age(hostProgress?.time, now)} · state update ${age(goal.updatedAt, now)}`)
+    const hostProgress = currentHostProgress(goal,now)
+    lines.push(`host progress ${age(hostProgress?.observedAt, now)} · state update ${age(goal.updatedAt, now)}`)
 
     let activity = goal.status.toUpperCase()
     if (goal.infrastructureRecovery?.kind) {
@@ -290,9 +292,9 @@ function readGoalDashboardSnapshot(sessionID: string, {goalRead, sequenceRead: q
     const now = Date.now()
     const notes = goal.progressNotes ?? []
     const latest = notes.at(-1)
-    const hostProgress = [...notes].reverse().find(note => typeof note.summary === "string" && note.summary.startsWith("[host:"))
+    const hostProgress = currentHostProgress(goal,now)
     const timestamp = (value: unknown) => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 8.64e15 ? new Date(value).toISOString() : ""
-    metrics.push({label:"Last host progress",value:age(hostProgress?.time,now)},{label:"Stalled turns",value:String(num(goal.stalledTurns))})
+    metrics.push({label:"Last host progress",value:age(hostProgress?.observedAt,now)},{label:"Stalled turns",value:String(num(goal.stalledTurns))})
     items.push({id:clean(goal.id,256),kind:"goal",title:clean(goal.objective),status:clean(goal.status,40),
       detail:clean(goal.stopReason||goal.progressNotes?.at(-1)?.summary||""),meta:clean((goal.completionMode??"verified")+" · r"+(goal.revision??"?")+(model?" · "+model:"")),
       current:proven,total:required.length,actions})
@@ -304,8 +306,8 @@ function readGoalDashboardSnapshot(sessionID: string, {goalRead, sequenceRead: q
     // Keep the 80-card RPC limit: a health warning takes priority over the
     // secondary progress-note card, not the queue or acceptance requirements.
     if (health.status !== "recorded") activity("activity:health","Goal health",health.status,health.detail,"Read-only · not live execution")
-    if (hostProgress) activity("activity:host","Last host progress","recorded",hostProgress.summary,timestamp(hostProgress.time))
-    if (health.status === "recorded" && latest && latest !== hostProgress) activity("activity:note","Last progress note","recorded",latest.summary,[timestamp(latest.time),latest.next && "Next: "+latest.next].filter(Boolean).join(" · "))
+    if (hostProgress) activity("activity:host","Last host progress","recorded","Host-observed change: "+hostProgress.source,timestamp(hostProgress.observedAt))
+    if (health.status === "recorded" && latest && !hostProgress) activity("activity:note","Last progress note","recorded",latest.summary,[timestamp(latest.time),latest.next && "Next: "+latest.next].filter(Boolean).join(" · "))
     const recovery = goal.infrastructureRecovery
     if (recovery?.kind) activity("activity:recovery","Retry recovery","waiting",recovery.reason,[recovery.kind,"Attempt "+num(recovery.attempt),Number(recovery.nextRetryAt) > 0 && timestamp(recovery.nextRetryAt) && "Retry at "+timestamp(recovery.nextRetryAt)].filter(Boolean).join(" · "))
     else if (goal.pendingContinuation) activity("activity:continuation","Continuation pending","pending","Persisted continuation marker; not proof of a running model.","")

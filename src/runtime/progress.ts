@@ -66,6 +66,7 @@ export function markHostProgress(goal: GoalState, input: {
     ...goal,
     progressRevision: goal.progressRevision + 1,
     progressFingerprints: [...existing, fingerprint].slice(-128),
+    hostProgressObservation: { sessionID: goal.sessionID, goalRevision: goal.revision, observedAt: now, source: input.source.slice(0, 100) },
     progressNotes: input.summary
       ? [...goal.progressNotes, { time: now, summary: `[host:${input.source}] ${input.summary}`, next: "" }].slice(-50)
       : goal.progressNotes,

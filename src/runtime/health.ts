@@ -7,7 +7,10 @@ type HealthInput = {
   createdAt?: number
   updatedAt?: number
   stopReason?: string
-  progressNotes?: Array<{time?: number; summary?: string}>
+  sessionID?: string
+  revision?: number
+  revisionStartedAt?: number
+  hostProgressObservation?: unknown
   pendingContinuation?: boolean
   infrastructureRecovery?: {kind?: string; reason?: string; nextRetryAt?: number}
   unitRotation?: {handoff?: {phase?: string}}
@@ -18,6 +21,22 @@ const RETRY_OVERDUE_MS = 5 * 60_000
 
 function timestamp(value: unknown, now: number): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= now ? value : undefined
+}
+
+/** Only the structured host field is authoritative for advisory age. A
+ * user/agent-authored progress note may have any prefix; never infer provenance
+ * or refresh the health clock from its text. Older snapshots remain readable. */
+export function currentHostProgress(goal: HealthInput, now = Date.now()): {observedAt:number;source:string} | undefined {
+  const value=goal.hostProgressObservation
+  if (!value || typeof value!=="object" || Array.isArray(value)) return undefined
+  const record=value as Record<string,unknown>
+  if (!goal.sessionID || !Number.isSafeInteger(goal.revision) ||
+      record.sessionID!==goal.sessionID || record.goalRevision!==goal.revision) return undefined
+  const observedAt=timestamp(record.observedAt,now)
+  if (observedAt===undefined || typeof record.source!=="string" || !record.source.trim()) return undefined
+  const started=timestamp(goal.revisionStartedAt,now)
+  if (started!==undefined && observedAt<started) return undefined
+  return {observedAt,source:record.source.replace(/[\u0000-\u001f\u007f-\u009f]/g," ").slice(0,100)}
 }
 
 function elapsed(ms: number): string {
@@ -42,17 +61,14 @@ export function describeGoalHealth(goal: HealthInput, now = Date.now()): {status
   }
   const phase = goal.unitRotation?.handoff?.phase
   if (phase && phase !== "dispatched") return {status:"review",detail:"Session handoff is unresolved (" + phase + "). Inspect the source and successor."}
-  const hostNotes = (goal.progressNotes ?? []).filter(note => typeof note.summary === "string" && note.summary.startsWith("[host:"))
-  const lastHost = hostNotes.reduce<number | undefined>((last,note) => {
-    const value = timestamp(note.time,now)
-    return value === undefined ? last : Math.max(last ?? 0,value)
-  },undefined)
-  const baseline = lastHost ?? timestamp(goal.createdAt,now)
+  const lastHost = currentHostProgress(goal,now)?.observedAt
+  const baseline = lastHost ?? timestamp(goal.revisionStartedAt,now) ??
+    (goal.revision===1 ? timestamp(goal.createdAt,now) : undefined)
   const lastUpdate = timestamp(goal.updatedAt,now)
   const age = baseline === undefined ? undefined : now - baseline
   const quiet = lastUpdate === undefined ? "" : " Last state update " + elapsed(now-lastUpdate) + " ago."
   if (age !== undefined && age >= GOAL_QUIET_REVIEW_MS) {
-    return {status:"review",detail:(lastHost === undefined ? "No recorded host progress since creation (" + elapsed(age) + ")." : "Last recorded host progress " + elapsed(age) + " ago.") + quiet + " Inspect the native session; this is not proof of a stalled execution."}
+    return {status:"review",detail:(lastHost === undefined ? "No recorded host progress for this revision (" + elapsed(age) + ")." : "Last recorded host progress " + elapsed(age) + " ago.") + quiet + " Inspect the native session; this is not proof of a stalled execution."}
   }
   if (goal.pendingContinuation) return {status:"waiting",detail:"Continuation marker is pending; not proof of a running model." + quiet}
   return {status:"recorded",detail:(lastHost === undefined ? "No recent host progress timestamp is available." : "Last recorded host progress " + elapsed(now-lastHost) + " ago.") + quiet + " Live execution is not verified."}

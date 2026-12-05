@@ -50,19 +50,69 @@ function executionLine(goal: GoalState): string {
   return parts.length ? parts.join(" | ") : "unbound"
 }
 
+function closureReceiptSection(goal: GoalState): string {
+  const receipt = goal.closureReceipt
+  if (!receipt || receipt.schemaVersion !== 1 || receipt.goalID !== goal.id || receipt.revision !== goal.revision ||
+      !Array.isArray(receipt.requirements) || !Array.isArray(receipt.observations)) {
+    return "\nClosure receipt: unavailable (legacy or invalid record); no new verification was performed."
+  }
+
+  // This is a historical presentation surface, not a second completion
+  // authority. Do not throw on malformed older records or echo unbounded data.
+  const digest = (value: unknown): string | undefined =>
+    typeof value === "string" && /^[a-f0-9]{64}$/i.test(value) ? value : undefined
+  const id = (value: unknown): string =>
+    typeof value === "string" && /^[A-Za-z0-9_.:-]{1,160}$/.test(value) ? value : "[invalid ID]"
+  const date = (value: unknown): string =>
+    typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 8.64e15 ? new Date(value).toISOString() : "[invalid timestamp]"
+  const cap = 40
+  const rows: string[] = [
+    `Closure receipt: recorded for r${receipt.revision}; ${receipt.requirements.length} required contracts, ${receipt.observations.length} evidence observations. Historical, not a fresh verification.`,
+    `Completed at: ${date(receipt.completedAt)}`,
+    `Audit snapshot SHA-256: ${digest(receipt.auditSnapshotSha256) ?? "[invalid digest]"}`,
+    "Accepted requirement proof:"
+  ]
+  for (const entry of receipt.requirements.slice(0, cap)) {
+    if (!entry || !Array.isArray(entry.evidenceIDs)) { rows.push("- [invalid requirement record]"); continue }
+    const kind = ["semantic", "command", "file"].includes(entry.verification) ? entry.verification : "[invalid verification]"
+    rows.push(`- ${id(entry.requirementID)} [${kind}]: ${entry.evidenceIDs.slice(0, 12).map(id).join(", ") || "none"}${entry.evidenceIDs.length > 12 ? " (more in saved receipt)" : ""}`)
+  }
+  if (receipt.requirements.length > cap) rows.push(`- ... ${receipt.requirements.length - cap} more requirements in saved receipt`)
+  rows.push("Accepted evidence observations (host / verifier / user):")
+  const present = new Set(receipt.observations.filter(item => item && typeof item.evidenceID === "string").map(item => item.evidenceID))
+  for (const item of receipt.observations.slice(0, cap)) {
+    if (!item || !["host", "verifier", "user"].includes(item.trust)) { rows.push("- [invalid evidence observation]"); continue }
+    const kind = ["command", "file", "diff", "artifact", "runtime", "external", "manual"].includes(item.kind) ? item.kind : "[invalid kind]"
+    const details = [`- ${id(item.evidenceID)} [${item.trust}/${kind}] ${date(item.createdAt)}`]
+    if (digest(item.sourceSha256)) details.push("source SHA-256 " + item.sourceSha256)
+    if (typeof item.exitCode === "number" && Number.isSafeInteger(item.exitCode)) details.push("exit " + item.exitCode)
+    if (digest(item.outputSha256)) details.push("output SHA-256 " + item.outputSha256)
+    rows.push(details.join(" | "))
+    if (Array.isArray(item.artifacts)) {
+      for (const artifact of item.artifacts.slice(0, 8)) {
+        if (!artifact || !digest(artifact.pathSha256)) { rows.push("  - [invalid artifact observation]"); continue }
+        const name = typeof artifact.path === "string" && artifact.path.length <= 512 &&
+          !/^[A-Za-z]:|^[\\/]|[\x00-\x1f\x7f]/.test(artifact.path) && !artifact.path.split(/[\\/]/).includes("..")
+          ? JSON.stringify(artifact.path) : "path SHA-256 " + artifact.pathSha256
+        rows.push("  - " + name + " | " + (artifact.absent === true ? "observed absent" : "SHA-256 " + (digest(artifact.sha256) ?? "[invalid digest]")))
+      }
+      if (item.artifacts.length > 8) rows.push("  - More artifacts in saved receipt")
+    }
+    if (Array.isArray(item.hostEvidenceIDs)) {
+      rows.push("  - Host refs: " + item.hostEvidenceIDs.slice(0, 12).map(ref => id(ref) + (present.has(ref) ? "" : " (reference only)")).join(", ") + (item.hostEvidenceIDs.length > 12 ? " (more in saved receipt)" : ""))
+    }
+  }
+  if (receipt.observations.length > cap) rows.push(`- ... ${receipt.observations.length - cap} more observations in saved receipt`)
+  return "\n" + rows.join("\n")
+}
+
 function gateSection(goal: GoalState): string {
   if ((goal.completionMode ?? "verified") === "continuous") {
     return "Completion gate: CONTINUOUS\nGate reasons:\n- automatic completion is disabled for this Goal mode"
   }
   if (goal.status === "completed") {
     const summary = goal.completionSummary ? `\nCompletion summary: ${goal.completionSummary}` : ""
-    const receipt = goal.closureReceipt
-    const recorded = receipt?.schemaVersion === 1 && receipt.goalID === goal.id && receipt.revision === goal.revision
-      && Array.isArray(receipt.requirements) && Array.isArray(receipt.observations)
-    const receiptLine = recorded
-      ? `\nClosure receipt: recorded for r${receipt.revision}; ${receipt.requirements.length} required contracts, ${receipt.observations.length} evidence observations. Historical, not a fresh verification.`
-      : "\nClosure receipt: unavailable (legacy or invalid record); no new verification was performed."
-    return `Completion gate: COMPLETED${summary}${receiptLine}`
+    return `Completion gate: COMPLETED${summary}${closureReceiptSection(goal)}`
   }
 
   const audit = auditCompletion(goal)

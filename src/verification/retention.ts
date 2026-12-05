@@ -11,7 +11,8 @@ function verificationKey(item: EvidenceRecord): string {
  * target remains 500 records, but correctness-critical records are pinned:
  *
  * - current-revision trusted evidence still referenced by a requirement; and
- * - the latest current-revision host/verifier result for each verification key.
+ * - the latest current-revision host/verifier result for each verification key; and
+ * - retained passing host observations cited by pinned passing verifier records.
  *
  * If the pinned set itself exceeds the target, retain every pin rather than
  * silently weakening completion auditing. In the common case, fill the
@@ -47,6 +48,26 @@ export function retainEvidenceRecords(
     if (!previous || item.createdAt >= previous.createdAt) latestVerification.set(key, item)
   }
   for (const item of latestVerification.values()) pinned.add(item.id)
+
+  // The accepted semantic verdict can cite a passing host command/file
+  // record which is no longer the latest of its kind. Retaining just the
+  // verdict would leave an unverifiable dangling link in its closure receipt.
+  // Never synthesize observations for runtime-only IDs or stale revisions.
+  for (const id of [...pinned]) {
+    const item = byID.get(id)
+    if (item?.trust !== "verifier" || item.passed !== true) continue
+    const raw = item.metadata?.hostEvidenceIDs
+    if (typeof raw !== "string") continue
+    try {
+      const references: unknown = JSON.parse(raw)
+      if (!Array.isArray(references)) continue
+      for (const reference of references) {
+        if (typeof reference !== "string") continue
+        const host = byID.get(reference)
+        if (host?.goalRevision === goal.revision && host.trust === "host" && host.passed === true) pinned.add(host.id)
+      }
+    } catch { /* malformed historical metadata is not new evidence */ }
+  }
 
   if (pinned.size >= boundedLimit) {
     return evidence.filter((item) => pinned.has(item.id))

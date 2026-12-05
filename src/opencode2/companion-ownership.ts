@@ -1,4 +1,4 @@
-import { lstat, readFile } from "node:fs/promises"
+import { persistedLoopReservation } from "../persistence/loop-reservation.js"
 import path from "node:path"
 
 type PeerHost = {
@@ -50,44 +50,6 @@ async function readPeer(ctx: PeerHost, definition: object, method: string, sessi
   return withinPeerDeadline(signal => rpc.call(ctx, definition)[method]!({sessionID}, {signal}))
 }
 
-/** Older Loop versions have no reservation RPC. Only inspect their exact
- * session shard, never mutate it or install/load the other plugin. Uncertain
- * admitted work is not an idle session. Ordinary inactive jobs do not block.
- */
-async function legacyLoopAdmission(directory: string, sessionID: string): Promise<string | undefined> {
-  if (!/^[A-Za-z0-9_.-]{1,80}$/.test(sessionID) || sessionID.startsWith("-") || sessionID.endsWith("-") || sessionID === "." || sessionID === "..") return "Loop session identity could not be checked."
-  let file = path.resolve(directory)
-  try {
-    const parts = [".opencode","opencode-loop",sessionID+".json"]
-    for (const [index, part] of parts.entries()) {
-      file = path.join(file, part)
-      const stat = await lstat(file)
-      if (stat.isSymbolicLink() || (index < 2 ? !stat.isDirectory() : !stat.isFile() || stat.size > 8_000_000)) {
-        return "Loop admission storage could not be verified."
-      }
-    }
-    const value = record(JSON.parse(await readFile(file,"utf8")))
-    if (!Array.isArray(value?.jobs)) return "Loop admission storage could not be verified."
-    const ids = new Set<string>()
-    let reserved = false
-    for (const raw of value.jobs) {
-      const job = record(raw)
-      if (!job || typeof job.id !== "string" || !job.id.trim() || ids.has(job.id)) return "Loop admission storage could not be verified."
-      ids.add(job.id)
-      if (job.v2Run != null) {
-        const run = record(job.v2Run)
-        if (!run || typeof run.id !== "string" || !run.id.trim()) return "Loop admission storage could not be verified."
-        reserved = true
-      }
-    }
-    if (reserved) return "Loop has an unresolved admission in this session."
-    return undefined
-  } catch (error) {
-    if (record(error)?.code === "ENOENT") return undefined
-    return "Loop admission storage could not be verified."
-  }
-}
-
 export function actionNeedsCompanionCheck(action: string): boolean {
   // Pause/edit/clear may interrupt a native execution. A budget patch or
   // queue activation can re-arm a previously stopped Goal.
@@ -129,11 +91,7 @@ export async function companionReservation(ctx: PeerHost, directory: string, ses
       // still be an older version without this RPC. Inspect the durable shard.
     }
   }
-  try {
-    return await withinPeerDeadline(() => legacyLoopAdmission(directory,sessionID))
-  } catch {
-    return "Loop admission storage could not be verified."
-  }
+  return persistedLoopReservation(directory,sessionID)
 }
 
 export async function requireCompanionIdle(ctx: PeerHost, directory: string, sessionID: string): Promise<void> {

@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util"
 import type { GoalRuntimeFingerprint, GoalState, GoalUnitRotation } from "../domain/types.js"
 import { stampGoalRuntimeFingerprint } from "../runtime/fingerprint.js"
 import { acquireGoalStoreProcessLock, GoalStoreConcurrencyError } from "./process-lock.js"
+import { assertNoPersistedLoopAdmission } from "./loop-reservation.js"
 
 export { GoalStoreConcurrencyError }
 export type { GoalStoreConcurrencyKind } from "./process-lock.js"
@@ -445,6 +446,8 @@ export class GoalStore {
         return { ok: false, reason: "handoff", source }
       }
 
+      // Restore claims the same durable ownership as a newly created Goal.
+      await assertNoPersistedLoopAdmission(this.directory,sessionID)
       if (current) await this.#archive(current, "replaced")
       const nextGeneration = Math.max(storageGeneration(source.goal), storageGeneration(current)) + 1
       const restored: GoalState = {
@@ -467,6 +470,12 @@ export class GoalStore {
       const previous = await readStateFile(this.directory, file, state.sessionID)
       if (options.expectedGoal !== undefined && !matchesGoalIdentity(previous, options.expectedGoal)) {
         throw new GoalStoreConcurrencyError("stale_write", "authorized Goal identity changed before save", file)
+      }
+      // Goal and native Loop serialize new ownership through this existing
+      // session lease. Recheck the Loop shard while locked, before any
+      // archive or live write; a pre-lock RPC observation is insufficient.
+      if ((!previous || previous.status === "completed") && state.status !== "completed") {
+        await assertNoPersistedLoopAdmission(this.directory,state.sessionID)
       }
       const expectedGeneration = storageGeneration(state)
       let nextGeneration: number

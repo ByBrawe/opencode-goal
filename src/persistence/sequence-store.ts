@@ -13,6 +13,7 @@ import type {
 } from "../domain/sequence.js"
 import type { GoalState } from "../domain/types.js"
 import { acquireGoalStoreProcessLock } from "./process-lock.js"
+import { assertNoPersistedLoopAdmission } from "./loop-reservation.js"
 import { assertGoalStoragePathSafe, GoalStore, GoalStoreIntegrityError, GoalStoreConcurrencyError, matchesGoalIdentity, type ExpectedGoalIdentity, type GoalArchiveRecord } from "./store.js"
 
 function shard(value: string): string {
@@ -244,6 +245,9 @@ export class GoalSequenceStore {
       }
       if (current && current.status !== "completed") return { ok: false, reason: "live_unfinished", current }
 
+      // Both queue promotion and ordinary Goal.save use the same session
+      // process lease. Check before marking the head as activating.
+      await assertNoPersistedLoopAdmission(this.directory,sessionID)
       let queued = head
       if (!head.activating) {
         queued = { ...head, activating: true }

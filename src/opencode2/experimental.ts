@@ -1719,6 +1719,7 @@ export const OpenCode2GoalsExperimental = {
       source: OpenCode2GoalContinuationSource,
     ) => {
       if (lifecycleAbort.signal.aborted || !autonomousEnabled || autonomousDispatching.has(sessionID) || typeof ctx.session.prompt !== "function") return
+      if (source === "recovery" && (runtime.activeExecutionGenerationBySession.has(sessionID) || handoffDispatching.has(sessionID))) return
 
       // Claim before the first await: concurrent triggers must not both
       // pass the guard while resolving the same persisted Goal.
@@ -1731,6 +1732,7 @@ export const OpenCode2GoalsExperimental = {
       const steeringEpoch = workTools.currentSteeringEpoch(sessionID)
       const superseded = () => lifecycleAbort.signal.aborted
         || autonomousDispatching.get(sessionID) !== dispatchOwner
+        || (source === "recovery" && (runtime.activeExecutionGenerationBySession.has(sessionID) || handoffDispatching.has(sessionID)))
         || currentExecutionGeneration(runtime, sessionID) !== generation
         || workTools.currentSteeringEpoch(sessionID) !== steeringEpoch
       let messageID = ""
@@ -2252,67 +2254,99 @@ export const OpenCode2GoalsExperimental = {
       hostLimitRetryTimers.delete(sessionID)
     }
 
-    async function wakeHostLimitRetry(sessionID: string): Promise<void> {
-      cancelHostLimitRetry(sessionID)
-      if (lifecycleAbort.signal.aborted) return
+    type HostRetryOwner = {
+      sessionID: string
+      goalID: string
+      revision: number
+      kind: NonNullable<GoalState["infrastructureRecovery"]>["kind"]
+      attempt: number
+      startedAt: number
+      retryAt: number
+    }
+
+    function matchingHostRetry(goal: GoalState | null | undefined, owner: HostRetryOwner): goal is GoalState {
+      const recovery = goal?.infrastructureRecovery
+      return Boolean(goal && goal.status === "active" && goal.sessionID === owner.sessionID &&
+        goal.id === owner.goalID && goal.revision === owner.revision &&
+        recovery?.kind === owner.kind && recovery.attempt === owner.attempt &&
+        recovery.startedAt === owner.startedAt && recovery.nextRetryAt === owner.retryAt)
+    }
+
+    function hostRetryBusy(sessionID: string): boolean {
+      return runtime.activeExecutionGenerationBySession.has(sessionID) ||
+        backgroundPending.has(sessionID) || autonomousDispatching.has(sessionID) || handoffDispatching.has(sessionID)
+    }
+
+    function installHostRetry(owner: HostRetryOwner, delay: number, readFailures = 0): void {
+      if (lifecycleAbort.signal.aborted || !autonomousEnabled) return
+      cancelHostLimitRetry(owner.sessionID)
+      const timer = setTimeout(() => {
+        if (hostLimitRetryTimers.get(owner.sessionID) !== timer) return
+        void wakeHostLimitRetry(owner, timer, readFailures)
+      }, Math.min(2_147_483_647, Math.max(0, delay)))
+      ;(timer as any).unref?.()
+      hostLimitRetryTimers.set(owner.sessionID, timer)
+    }
+
+    async function wakeHostLimitRetry(owner: HostRetryOwner, timer: ReturnType<typeof setTimeout>, readFailures: number): Promise<void> {
+      const sessionID = owner.sessionID
+      // Retain the expired timer as the ownership token until the async
+      // wake completes. Deletion, pause/recovery replacement or shutdown may
+      // revoke it while a location lookup or storage operation is pending.
+      const stillCurrent = () => !lifecycleAbort.signal.aborted && autonomousEnabled && hostLimitRetryTimers.get(sessionID) === timer
+      if (!stillCurrent()) return
       try {
         const { store, goal } = await coordinatorGoal(sessionID)
-        if (lifecycleAbort.signal.aborted || !goal || goal.status !== "active" || !goal.infrastructureRecovery) return
-
+        if (!stillCurrent() || !matchingHostRetry(goal, owner)) return
         const now = Date.now()
-        if (goal.infrastructureRecovery.nextRetryAt > now) {
-          armHostLimitRetry(goal)
+        if (owner.retryAt > now) {
+          installHostRetry(owner, owner.retryAt - now)
           return
         }
-
-        if (
-          runtime.activeExecutionGenerationBySession.has(sessionID)
-          || backgroundPending.has(sessionID)
-          || autonomousDispatching.has(sessionID)
-        ) {
-          const timer = setTimeout(() => {
-            if (hostLimitRetryTimers.get(sessionID) !== timer) return
-            void wakeHostLimitRetry(sessionID)
-          }, OPENCODE2_INFRA_RETRY_POLL_MS)
-          ;(timer as any).unref?.()
-          hostLimitRetryTimers.set(sessionID, timer)
+        if (hostRetryBusy(sessionID)) {
+          installHostRetry(owner, OPENCODE2_INFRA_RETRY_POLL_MS)
           return
         }
-
-        const result = await mutateGoal(store, sessionID, (latest) => {
-          if (lifecycleAbort.signal.aborted || latest.status !== "active" || !latest.infrastructureRecovery) return null
-          if (latest.id !== goal.id || latest.revision !== goal.revision) return null
-          if (latest.infrastructureRecovery.nextRetryAt <= 0 || latest.infrastructureRecovery.nextRetryAt > now) return null
+        const generation = currentExecutionGeneration(runtime, sessionID)
+        const eligible = () => stillCurrent() && !hostRetryBusy(sessionID) &&
+          currentExecutionGeneration(runtime, sessionID) === generation
+        const result = await mutateGoal(store, sessionID, latest => {
+          if (!eligible() || !matchingHostRetry(latest, owner)) return null
+          if (isReadOnlyAgent(latest.execution?.agent) || budgetLimitHits(latest.usage, latest.budget).length > 0) return null
           return markInfrastructureRecoveryDispatched(latest, now)
         })
+        if (!stillCurrent()) return
         if (!result?.wrote) {
-          if (result?.goal.infrastructureRecovery?.nextRetryAt) armHostLimitRetry(result.goal)
+          if (matchingHostRetry(result?.goal, owner) &&
+            !isReadOnlyAgent(result.goal.execution?.agent) && budgetLimitHits(result.goal.usage, result.goal.budget).length === 0) {
+            installHostRetry(owner, OPENCODE2_INFRA_RETRY_POLL_MS)
+          }
           return
         }
-        await scheduleAutonomousContinuation(
-          sessionID,
-          result.goal,
-          continuationPrompt(result.goal),
-          "recovery",
-        )
+        // The durable marker has been consumed. A later ambiguous failure
+        // cannot authorize a fresh ID; leave it for status/review if the
+        // generation or owner changed after publication.
+        if (!eligible()) return
+        await scheduleAutonomousContinuation(sessionID, result.goal, continuationPrompt(result.goal), "recovery")
       } catch {
-        // A failed wake must not manufacture authority. Persisted recovery
-        // remains the source of truth and a later host/restart boundary can retry.
+        // A temporary read/lock failure used to drop the sole wake timer.
+        // Retry observation only, at most six times, and only for the exact
+        // recorded window. A consumed retry (nextRetryAt=0) cannot replay.
+        if (stillCurrent() && readFailures < 6) installHostRetry(owner, OPENCODE2_INFRA_RETRY_POLL_MS, readFailures + 1)
+      } finally {
+        if (hostLimitRetryTimers.get(sessionID) === timer) hostLimitRetryTimers.delete(sessionID)
       }
     }
 
     const armHostLimitRetry = (goal: GoalState) => {
       cancelHostLimitRetry(goal.sessionID)
-      if (lifecycleAbort.signal.aborted) return
-      const retryAt = goal.infrastructureRecovery?.nextRetryAt
-      if (goal.status !== "active" || !retryAt || retryAt <= 0) return
-
-      const timer = setTimeout(() => {
-        if (hostLimitRetryTimers.get(goal.sessionID) !== timer) return
-        void wakeHostLimitRetry(goal.sessionID)
-      }, Math.min(2_147_483_647, Math.max(0, retryAt - Date.now())))
-      ;(timer as any).unref?.()
-      hostLimitRetryTimers.set(goal.sessionID, timer)
+      if (lifecycleAbort.signal.aborted || !autonomousEnabled || goal.status !== "active") return
+      const recovery = goal.infrastructureRecovery
+      if (!recovery || !Number.isFinite(recovery.nextRetryAt) || recovery.nextRetryAt <= 0) return
+      installHostRetry({
+        sessionID: goal.sessionID, goalID: goal.id, revision: goal.revision,
+        kind: recovery.kind, attempt: recovery.attempt, startedAt: recovery.startedAt, retryAt: recovery.nextRetryAt,
+      }, recovery.nextRetryAt - Date.now())
     }
 
     const nativeToolHooks = typeof ctx.tool.hook === "function"

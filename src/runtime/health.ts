@@ -48,6 +48,9 @@ function elapsed(ms: number): string {
 export function describeGoalHealth(goal: HealthInput, now = Date.now()): {status: "recorded" | "waiting" | "review"; detail: string} {
   if (goal.status === "waiting_user") return {status:"waiting",detail:"Waiting for user input; no automatic wake is implied."}
   if (goal.status === "handoff_pending") return {status:"review",detail:"Unresolved session handoff. Inspect the successor session before resuming."}
+  if (goal.status === "paused") return {status:goal.infrastructureRecovery?.kind ? "review" : "waiting",detail:"Goal is paused; automatic continuation is not implied. Review the recorded stop reason before using the host-native resume command."}
+  if (["blocked","budget_limited","usage_limited"].includes(goal.status)) return {status:"review",detail:"Goal is "+goal.status+". Resolve the recorded blocker or limit before resuming; no autonomous continuation is authorized by this status."}
+  if (goal.status === "handed_off") return {status:"recorded",detail:"Ownership moved to the successor session. Do not restart this predecessor."}
   if (goal.status !== "active") return {status:"recorded",detail:"Persisted state: " + goal.status + ". Check the recorded stop reason before resuming."}
   const recovery = goal.infrastructureRecovery
   if (recovery?.kind) {
@@ -77,6 +80,9 @@ export function describeGoalHealth(goal: HealthInput, now = Date.now()): {status
     : "Last recorded host progress " + elapsed(now-lastHost) + " ago." + (observedSinceActivation?"":" (before this activation).")
   if (age !== undefined && age >= GOAL_QUIET_REVIEW_MS) {
     return {status:"review",detail:(observedSinceActivation?hostDetail:"No recorded host progress since "+(activation!==undefined?"activation":"revision start")+" ("+elapsed(age)+").") + quiet + " Inspect the native session; this is not proof of a stalled execution."}
+  }
+  if (baseline === undefined && lastUpdate !== undefined && now-lastUpdate >= GOAL_QUIET_REVIEW_MS) {
+    return {status:"review",detail:"No trustworthy progress or activation timestamp is available." + quiet + " Inspect the native session; no live execution or stall is confirmed."}
   }
   if (goal.pendingContinuation) return {status:"waiting",detail:"Continuation marker is pending; not proof of a running model." + quiet}
   return {status:"recorded",detail:hostDetail + quiet + " Live execution is not verified."}

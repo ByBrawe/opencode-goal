@@ -88,7 +88,9 @@ export async function registerGoalStatusRpc(ctx: GoalStatusHost, lifecycleHealth
         text = "Lifecycle: " + health + "\n" + text
         snapshot = {
           ...snapshot,
-          metrics: [{label: "Lifecycle", value: health}, ...snapshot.metrics.slice(0,9)],
+          // The RPC permits ten metrics total. Keep the complete queue count
+          // and requirement overflow count; the sidebar still reports stalls.
+          metrics: [{label: "Lifecycle", value: health}, ...(snapshot.metrics.length > 9 ? snapshot.metrics.filter(metric => metric.label !== "Stalled turns") : snapshot.metrics).slice(0,9)],
           items: health === "Connected" ? snapshot.items : snapshot.items.map(item => ({...item, actions: []})),
           token: createHash("sha256").update(JSON.stringify([snapshot.token,health])).digest("hex"),
         }

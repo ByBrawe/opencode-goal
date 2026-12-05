@@ -73,7 +73,7 @@ function compactDuration(ms: number): string {
 }
 
 function age(value: number | undefined, now: number): string {
-  if (typeof value !== "number" || !Number.isFinite(value)) return "n/a"
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > now) return "n/a"
   return `${compactDuration(Math.max(0, now - value))} ago`
 }
 
@@ -94,6 +94,7 @@ function validGoal(value: unknown, sessionID: string): value is {
   revision?: number
   createdAt?: number
   revisionStartedAt?: number
+  activeSince?: number
   hostProgressObservation?: unknown
   updatedAt?: number
   stopReason?: string
@@ -138,6 +139,8 @@ function validSequence(value: unknown, sessionID: string): value is { sessionID:
   return sequence.schemaVersion === 1 && sequence.sessionID === sessionID && Number.isSafeInteger(sequence.generation) && sequence.generation >= 0 && Array.isArray(sequence.items)
     && sequence.items.every((item: any) => item && typeof item.id === "string" && Boolean(item.id.trim()) && typeof item.objective === "string" && (item.activating === undefined || typeof item.activating === "boolean"))
     && new Set(sequence.items.map((item: any) => item.id)).size === sequence.items.length
+    // Match sequence-store: an unfinished activation may only be the head.
+    && sequence.items.every((item: any, index: number) => !item.activating || index === 0)
 }
 
 function readPanelFiles(root: string, sessionID: string) {
@@ -309,7 +312,7 @@ function readGoalDashboardSnapshot(sessionID: string, {goalRead, sequenceRead: q
     if (hostProgress) activity("activity:host","Last host progress","recorded","Host-observed change: "+hostProgress.source,timestamp(hostProgress.observedAt))
     if (health.status === "recorded" && latest && !hostProgress) activity("activity:note","Last progress note","recorded",latest.summary,[timestamp(latest.time),latest.next && "Next: "+latest.next].filter(Boolean).join(" · "))
     const recovery = goal.infrastructureRecovery
-    if (recovery?.kind) activity("activity:recovery","Retry recovery","waiting",recovery.reason,[recovery.kind,"Attempt "+num(recovery.attempt),Number(recovery.nextRetryAt) > 0 && timestamp(recovery.nextRetryAt) && "Retry at "+timestamp(recovery.nextRetryAt)].filter(Boolean).join(" · "))
+    if (recovery?.kind) activity("activity:recovery","Retry recovery",goal.status !== "active" ? "recorded" : health.status === "review" ? "review" : "waiting",recovery.reason,[recovery.kind,"Attempt "+num(recovery.attempt),Number(recovery.nextRetryAt) > 0 && timestamp(recovery.nextRetryAt) && "Retry at "+timestamp(recovery.nextRetryAt)].filter(Boolean).join(" · "))
     else if (goal.pendingContinuation) activity("activity:continuation","Continuation pending","pending","Persisted continuation marker; not proof of a running model.","")
     const todo = goal.todoPlan
     if (todo && typeof todo.total === "number") {

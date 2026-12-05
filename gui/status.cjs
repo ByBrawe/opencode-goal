@@ -284,13 +284,16 @@ function StatusView(ctx,props) {
     }
     const requirements=data.items.filter(i=>i.kind==="requirement");
     if(requirements.length){
-      const section=el("details");section.dataset.requirements="1";section.open=requirementsOpen;section.append(el("summary","",t("Requirements","Gereksinimler")+" ("+requirements.length+")"));
+      const section=el("details");section.dataset.requirements="1";section.open=requirementsOpen;const more=Number(data.metrics.find(m=>m.label==="More requirements")?.value);const total=Number.isSafeInteger(more)&&more>0?requirements.length+more:requirements.length;section.append(el("summary","",t("Requirements","Gereksinimler")+" ("+requirements.length+(total>requirements.length?" / "+total:"")+")"));
       for(const item of requirements)section.append(cardFor(item,data));cards.append(section);
     }
     const queue=data.items.filter(i=>i.kind==="queue");
     if(queue.length){
       cards.append(el("h3","",t("Goal queue","Hedef kuyruğu")));
       const activating=queue.some(item=>item.status==="activating");
+      const rawTotal=data.metrics.find(m=>m.label==="Queued")?.value;
+      const total=typeof rawTotal==="string"&&/^\d+$/.test(rawTotal)?Number(rawTotal):NaN;
+      const knownTotal=Number.isSafeInteger(total)&&total>=queue.length;
       const mutableSession=!primary.some(item=>["handoff_pending","handed_off"].includes(item.status));
       for(const [index,item] of queue.entries()){
         const card=cardFor(item,data);
@@ -305,13 +308,12 @@ function StatusView(ctx,props) {
         cards.append(card);
       }
       if(activating)cards.append(el("p","sub",t("Queue activation is in progress; changes are disabled.","Kuyruk etkinleştiriliyor; değişiklikler kapalı.")));
-      const total=Number(data.metrics.find(m=>m.label==="Queued")?.value);
-      if(Number.isSafeInteger(total)&&total>queue.length)cards.append(el("p","sub",t("Showing ","Gösterilen ")+queue.length+" / "+total));
+      if(knownTotal&&total>queue.length)cards.append(el("p","sub",t("Showing ","Gösterilen ")+queue.length+" / "+total));
       if(mutableSession&&!activating){
         if(!primary.length||primary[0].status==="completed")cards.append(control(t(...actionLabels.next),"goalx","next",false,data));
-        const count=Number.isSafeInteger(total)&&total>=queue.length?total:queue.length;
-        const clear=control(t("Clear queue ("+count+")","Kuyruğu temizle ("+count+")"),"goalx","queue clear",true,data);
-        cards.append(clear);
+        // Never confirm a destructive clear with only the visible page count.
+        if(knownTotal)cards.append(control(t("Clear queue ("+total+")","Kuyruğu temizle ("+total+")"),"goalx","queue clear",true,data));
+        else cards.append(el("p","sub",t("Total queue size unavailable; clear disabled. Refresh using a matching server plugin.","Toplam kuyruk sayısı alınamadı; temizleme kapalı. Uyumlu sunucu eklentisiyle yenile.")));
       }
     }
     const live=primary[0];

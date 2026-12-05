@@ -512,6 +512,34 @@ function requireLifecycleAuthority(runtime: OpenCode2DirectLifecycleRuntime): vo
   if (runtime.authorityLost) throw new Error("GoalX event stream unavailable; reload OpenCode before mutating or resuming goals.")
 }
 
+// Local command preparation is distinct from model execution. Serialize
+// admission and the single-use control mutation, but never retain the slot
+// while waiting for an entire model turn: pause/clear must remain available.
+const directPreparationByRuntime = new WeakMap<OpenCode2DirectLifecycleRuntime, Map<string, symbol>>()
+
+function claimDirectPreparation(runtime: OpenCode2DirectLifecycleRuntime, sessionID: string) {
+  let owners = directPreparationByRuntime.get(runtime)
+  if (!owners) {
+    owners = new Map()
+    directPreparationByRuntime.set(runtime, owners)
+  }
+  if (owners.has(sessionID)) {
+    throw new Error("Another GoalX command is being prepared or committed for this session. Inspect status before retrying.")
+  }
+  const owner = Symbol("goalx-command-preparation")
+  owners.set(sessionID, owner)
+  const current = () => owners.get(sessionID) === owner
+  return {
+    current,
+    assert: () => {
+      if (!current()) throw new Error("GoalX command preparation was revoked; inspect the session.")
+    },
+    release: () => {
+      if (current()) owners.delete(sessionID)
+    },
+  }
+}
+
 function currentExecutionGeneration(runtime: OpenCode2DirectLifecycleRuntime, sessionID: string): number {
   return runtime.executionGenerationBySession.get(sessionID) ?? 0
 }
@@ -683,6 +711,7 @@ export function observeOpenCode2LifecycleBoundary(
   }
 
   if (type === "session.deleted") {
+    directPreparationByRuntime.get(runtime)?.delete(sessionID)
     deleteSessionCapabilities(runtime, sessionID)
     runtime.executionGenerationBySession.delete(sessionID)
     runtime.activeExecutionGenerationBySession.delete(sessionID)
@@ -831,7 +860,7 @@ function requireDirectLifecycleCapabilities(
 
 async function loadDirectGoal(ctx: OpenCode2ExperimentalContext, sessionID: string, directory: string): Promise<GoalState | null> {
   const resolved = await resolveSessionDirectory(ctx, sessionID)
-  if (resolved !== directory) {
+  if (path.relative(directory, resolved) !== "") {
     throw new Error("OpenCode Goals V2 direct lifecycle capability workspace changed before execution; no Goal state was changed.")
   }
   return await new GoalStore(directory).load(sessionID)
@@ -844,17 +873,19 @@ async function applyAuthorizedGoalMutation(
   parsed: ReturnType<typeof parseGoalCommand>,
   expectedGoal: ExpectedGoalIdentity,
   runtime: OpenCode2DirectLifecycleRuntime,
+  stillAuthorized: () => void,
 ): Promise<{ goal: GoalState | null; message?: string; kickoff?: boolean }> {
-  requireLifecycleAuthority(runtime)
+  const assertAuthority = () => { requireLifecycleAuthority(runtime); stillAuthorized() }
+  assertAuthority()
   const resolved = await resolveSessionDirectory(ctx, sessionID)
-  if (resolved !== directory) {
+  if (path.relative(directory, resolved) !== "") {
     throw new Error("OpenCode Goals V2 direct lifecycle capability workspace changed before persistence; no Goal state was changed.")
   }
 
   if (actionNeedsCompanionCheck(parsed.action)) await requireCompanionIdle(ctx, directory, sessionID)
   const store = new GoalStore(directory, { onTransition: createGoalTransitionNotifier(directory) })
   let goal = await store.load(sessionID)
-  requireLifecycleAuthority(runtime)
+  assertAuthority()
   if (!matchesGoalIdentity(goal, expectedGoal)) {
     throw new Error("Goal identity or revision changed since the native command was admitted. Reissue the command; no Goal state was changed.")
   }
@@ -868,7 +899,7 @@ async function applyAuthorizedGoalMutation(
   if (parsed.action === "pause") {
     if (!goal) return { goal: null }
     const result = await mutateGoal(store, sessionID, latest => {
-      requireLifecycleAuthority(runtime)
+      assertAuthority()
       if (!matchesGoalIdentity(latest, expectedGoal)) return null
       assertDirectLifecycleSessionMutable(latest, parsed.action)
       return pauseGoal(latest)
@@ -885,7 +916,7 @@ async function applyAuthorizedGoalMutation(
   if (parsed.action === "resume") {
     if (!goal) throw new Error("No goal exists to resume. No Goal state was changed.")
     const result = await mutateGoal(store, sessionID, latest => {
-      requireLifecycleAuthority(runtime)
+      assertAuthority()
       if (!matchesGoalIdentity(latest, expectedGoal)) return null
       assertDirectLifecycleSessionMutable(latest, parsed.action)
       if (latest.status === "budget_limited" && budgetLimitHits(latest.usage, latest.budget).length) {
@@ -925,7 +956,7 @@ async function applyAuthorizedGoalMutation(
         await readGoalUnitIdentity(goal.unitRotation.command, directory),
       )
     }
-    requireLifecycleAuthority(runtime)
+    assertAuthority()
     await store.save(goal, { expectedGoal: atomicExpected })
     return { goal }
   }
@@ -955,7 +986,7 @@ async function applyAuthorizedGoalMutation(
       await readGoalUnitIdentity(goal.unitRotation.command, directory),
     )
   }
-  requireLifecycleAuthority(runtime)
+  assertAuthority()
   await store.save(goal, { expectedGoal: atomicExpected })
   return { goal }
 }
@@ -996,8 +1027,14 @@ async function executeAuthorizedGoalControl(
     throw new Error("OpenCode Goals V2 lifecycle capability arguments do not match the authenticated direct command. No Goal state was changed.")
   }
 
-  const applied = await applyAuthorizedGoalMutation(ctx, sessionID, capability.directory, parsed, capability.expectedGoal, runtime)
-  if (autonomousRuntime) clearOpenCode2GoalOwnership(autonomousRuntime, sessionID)
+  const preparation = claimDirectPreparation(runtime, sessionID)
+  let applied: Awaited<ReturnType<typeof applyAuthorizedGoalMutation>>
+  let stillCurrent = false
+  try {
+    applied = await applyAuthorizedGoalMutation(ctx, sessionID, capability.directory, parsed, capability.expectedGoal, runtime, preparation.assert)
+    stillCurrent = preparation.current() && !runtime.authorityLost
+  } finally { preparation.release() }
+  if (autonomousRuntime && stillCurrent) clearOpenCode2GoalOwnership(autonomousRuntime, sessionID)
   const goal = applied.goal
   const shouldKickoff = Boolean(
     goal?.status === "active"
@@ -1008,7 +1045,7 @@ async function executeAuthorizedGoalControl(
       || parsed.action === "resume"
     )
   )
-  if (autonomousRuntime && shouldKickoff && goal) {
+  if (autonomousRuntime && stillCurrent && shouldKickoff && goal) {
     rememberOpenCode2GoalKickoff(
       autonomousRuntime,
       sessionID,
@@ -1047,23 +1084,46 @@ export async function executeOpenCode2DirectGoalCommand(
     throw new Error(`OpenCode Goals V2 direct lifecycle does not support /goalx ${parsed.action}. No Goal state was changed.`)
   }
   requireDirectLifecycleCapabilities(ctx, parsed.action)
+  const preparation = claimDirectPreparation(runtime, input.sessionID)
+  const assertAuthority = () => { preparation.assert(); requireLifecycleAuthority(runtime) }
+  const report = (text: string) => {
+    preparation.assert()
+    // Presentation owns no preparation slot after the host call starts.
+    preparation.release()
+    return promptDirectReadOnly(ctx, input, text)
+  }
+  try {
+  if (DIRECT_MUTATION_ACTIONS.has(parsed.action)) {
+    assertAuthority()
+    // An explicit edit/pause/clear can supersede a previous command through
+    // its interruption boundary. Ordinary create/resume/admin must not
+    // silently overwrite a live single-use capability.
+    if (!["edit","pause","clear"].includes(parsed.action)) {
+      for (const capability of runtime.capabilities.values()) {
+        if (capability.sessionID === input.sessionID && capability.expiresAt >= Date.now()) {
+          throw new Error("Another GoalX command is awaiting execution. Inspect status before issuing another mutation.")
+        }
+      }
+    }
+  }
 
   const directory = await resolveSessionDirectory(ctx, input.sessionID)
   const goal = await loadDirectGoal(ctx, input.sessionID, directory)
+  preparation.assert()
   assertDirectLifecycleSessionMutable(goal, parsed.action)
 
   const readOnly = await readOpenCode2ControlPlane(directory, input.sessionID, parsed)
   if (readOnly !== undefined) {
-    await promptDirectReadOnly(ctx, input, readOnlyCommandPrompt(
+    await report(readOnlyCommandPrompt(
       parsed.action === "contract" ? "contract" : "status",
       readOnly,
     ))
     return { action: parsed.action, goal, dispatched: false }
   }
 
-  requireLifecycleAuthority(runtime)
+  assertAuthority()
   if (actionNeedsCompanionCheck(parsed.action)) await requireCompanionIdle(ctx, directory, input.sessionID)
-  requireLifecycleAuthority(runtime)
+  assertAuthority()
 
   if ((parsed.action === "create" || parsed.action === "edit") && !parsed.objective) {
     throw new Error('Usage: /goalx <objective> [--accept "criterion"] [--check "command"]')
@@ -1075,13 +1135,11 @@ export async function executeOpenCode2DirectGoalCommand(
     throw new Error("No goal exists to edit. No Goal state was changed.")
   }
   if (parsed.action === "resume" && !goal) {
-    await promptDirectReadOnly(ctx, input, "No goal exists. Respond only with that fact; do not perform work.")
+    await report("No goal exists. Respond only with that fact; do not perform work.")
     return { action: parsed.action, goal: null, dispatched: false }
   }
   if (parsed.action === "resume" && goal?.status === "budget_limited" && budgetLimitHits(goal.usage, goal.budget).length) {
-    await promptDirectReadOnly(
-      ctx,
-      input,
+    await report(
       readOnlyCommandPrompt("status", `${formatStatus(goal)}\nBudget is still exhausted. Increase or clear the reached limit before resuming.`),
     )
     return { action: parsed.action, goal, dispatched: false }
@@ -1096,16 +1154,18 @@ export async function executeOpenCode2DirectGoalCommand(
       throw new Error("Goal changed before administration; refresh and reissue the command.")
     }
     if (actionNeedsCompanionCheck(parsed.action)) await requireCompanionIdle(ctx, directory, input.sessionID)
-    requireLifecycleAuthority(runtime)
+    assertAuthority()
     const applied = await applyOpenCode2ControlPlaneMutation(directory, input.sessionID, parsed, { expectedGoal })
     if (!applied) {
       throw new Error(`OpenCode Goals V2 direct admin command did not handle /goalx ${parsed.action}. No Goal state was changed.`)
     }
     if (applied.ok === false) throw new Error(applied.message)
     let message = applied.message
+    const committedOwner = preparation.current() && !runtime.authorityLost
+    preparation.release()
     // The administrative write has already committed. A failed follow-up
     // must not invite the user to repeat a successful queue/history mutation.
-    if (runtime.authorityLost) {
+    if (!committedOwner) {
       if (applied.kickoff) message += "\nGoal saved, but continuation authority was lost. Reload and inspect /goalx status before resuming."
     } else {
       try { await options.onAdminMutation?.(input.sessionID, parsed, applied) }
@@ -1115,7 +1175,8 @@ export async function executeOpenCode2DirectGoalCommand(
     // just-activated Goal already has its own continuation. Do not enqueue
     // a presentation prompt that can supersede its last-user-message owner.
     // Idle, inactive sessions keep the historical chat acknowledgement.
-    if (!runtime.authorityLost && typeof ctx.session.prompt === "function" && !applied.kickoff
+    if (committedOwner && !directPreparationByRuntime.get(runtime)?.has(input.sessionID)
+      && !runtime.authorityLost && typeof ctx.session.prompt === "function" && !applied.kickoff
       && applied.goal?.status !== "active"
       && !runtime.activeExecutionGenerationBySession.has(input.sessionID)) {
       try {
@@ -1146,7 +1207,7 @@ export async function executeOpenCode2DirectGoalCommand(
   }
   assertDirectLifecycleSessionMutable(current, parsed.action)
   if (actionNeedsCompanionCheck(parsed.action)) await requireCompanionIdle(ctx, directory, input.sessionID)
-  requireLifecycleAuthority(runtime)
+  assertAuthority()
   const admissionGeneration = currentExecutionGeneration(runtime, input.sessionID)
 
   if (typeof ctx.session.prompt !== "function") {
@@ -1164,7 +1225,7 @@ export async function executeOpenCode2DirectGoalCommand(
     ...(input.delivery !== undefined ? { delivery: input.delivery } : {}),
   }
   const admitted = await withinGoalHostWait("direct command admission", () => {
-    requireLifecycleAuthority(runtime)
+    assertAuthority()
     if (currentExecutionGeneration(runtime, input.sessionID) !== admissionGeneration) throw new Error("Goal execution changed before command admission")
     return ctx.session.prompt!({ ...promptInput, resume: false })
   }, 30000)
@@ -1182,7 +1243,7 @@ export async function executeOpenCode2DirectGoalCommand(
     throw new Error("Goal or execution changed after command admission; the admitted message was not resumed. Reissue the command.")
   }
   assertDirectLifecycleSessionMutable(admittedGoal, parsed.action)
-  requireLifecycleAuthority(runtime)
+  assertAuthority()
   const capability: OpenCode2DirectCapability = {
     sessionID: input.sessionID,
     messageID,
@@ -1201,6 +1262,8 @@ export async function executeOpenCode2DirectGoalCommand(
   runtime.capabilities.set(key, capability)
 
   try {
+    assertAuthority()
+    preparation.release()
     const resumed = await ctx.session.prompt({ ...promptInput, id: messageID, resume: true })
     assertGoalPromptAccepted(resumed)
     const resumedMessageID = goalPromptMessageID(resumed)
@@ -1214,6 +1277,7 @@ export async function executeOpenCode2DirectGoalCommand(
   }
 
   return { action: parsed.action, goal, messageID, dispatched: true }
+  } finally { preparation.release() }
 }
 
 /**

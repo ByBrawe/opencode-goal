@@ -4,6 +4,8 @@ The documented published baseline is GoalX 1.3.50 and, optionally, Loop 0.6.10. 
 
 ## Install, update and verify
 
+On current main, the installer follows the OpenCode global configuration directory: `OPENCODE_CONFIG_DIR` takes precedence, followed by `XDG_CONFIG_HOME/opencode`, then `~/.config/opencode`. The current-main XDG correction is not a claim about the previously published package. Use the same environment as the intended host and stop competing config writers first.
+
 For an existing V2 installation, use the package's own installer:
 
 ```sh

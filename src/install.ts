@@ -14,7 +14,7 @@ const packageJSON = JSON.parse(await readFile(join(packageRoot, "package.json"),
 if (typeof packageJSON.version !== "string" || !packageJSON.version.trim()) throw new Error("package version is missing")
 const packageVersion = packageJSON.version
 const packageSpec = `${packageName}@${packageVersion}`
-const configDir = process.env.OPENCODE_CONFIG_DIR || join(homedir(), ".config", "opencode")
+const configDir = process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode")
 const configCandidates = ["opencode.json", "opencode.jsonc", "config.json", "config.jsonc"]
 const commandDir = join(configDir, "commands")
 const goalCommandPath = join(commandDir, "goal.md")

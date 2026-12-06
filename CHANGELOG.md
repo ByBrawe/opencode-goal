@@ -4,6 +4,8 @@ All notable changes to **OpenCode Goals** are documented here.
 
 ## 1.4.0 — release candidate (not published)
 
+- Keep companion ownership reserved when Loop storage changes during observation; require a valid full native Goal completion response before allowing GoalX takeover (#277/#283).
+
 - Bound timed-out configured check settlement independently of child close/pipe events, retaining exit 124 as failed evidence (#282/#281).
 
 - Reject empty explicit verifier proof, duplicate completion identities and missing structured objective/check contracts. Bind completion snapshots to session, objective, constraints and requirement source (#281).

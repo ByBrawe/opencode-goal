@@ -22,6 +22,21 @@ function supportsNativeGoal(version: string): boolean {
   const [major,minor,patch] = match.slice(1).map(Number)
   return major! > 2 || (major === 2 && (minor! > 2 || (minor === 2 && patch! >= 1)))
 }
+// Keep the same complete-state contract as Loop's public native Goal
+// guard. A bare status flag, malformed counters or missing identity is not
+// evidence that the built-in Goal has released this session.
+function validNativeGoalCompletion(goal: Record<string, unknown>): boolean {
+  const count = (value: unknown): boolean => typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+  return goal.status === "complete" &&
+    typeof goal.id === "string" && !!goal.id.trim() &&
+    typeof goal.objective === "string" && !!goal.objective.trim() &&
+    typeof goal.boot === "string" && !!goal.boot.trim() &&
+    count(goal.rounds) && typeof goal.maxRounds === "number" && count(goal.maxRounds) && goal.maxRounds > 0 &&
+    typeof goal.updatedAt === "number" && Number.isFinite(goal.updatedAt) && goal.updatedAt >= 0 && goal.updatedAt <= 8.64e15 &&
+    (goal.reason === undefined || typeof goal.reason === "string") &&
+    (goal.stalls === undefined || count(goal.stalls))
+}
+
 function rpcUnavailable(error: unknown): boolean {
   const item = record(error)
   return [item?.type, record(item?.data)?.type, record(item?.error)?.type].some(type => type === "rpc.unavailable" || type === "rpc.method_not_found")
@@ -71,7 +86,10 @@ export async function companionReservation(ctx: PeerHost, directory: string, ses
       if (goal !== null && (!native || (native.sessionID !== undefined && native.sessionID !== sessionID))) {
         return "Native /goal ownership response could not be verified."
       }
-      if (goal !== null && native?.status !== "complete") return "OpenCode's built-in /goal reserves this session."
+      if (goal !== null && native && !validNativeGoalCompletion(native)) {
+        if (native.status === "complete") return "Native /goal completion response could not be verified."
+        return "OpenCode's built-in /goal reserves this session."
+      }
     } catch {
       // The 2.4 catalog can be partial while plugins activate. Unknown or
       // unavailable native RPC is not proof that /goal is absent.

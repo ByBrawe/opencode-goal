@@ -33,6 +33,8 @@ The extension is **/goalx on OpenCode 2**; the built-in /goal belongs to OpenCod
 
 ## Goal installer
 
+**Published V1 recovery (#275):** `npx -y @bybrawe/opencode-goal@1.3.50 --legacy-v1` selects the legacy dialect; verify `/goal status` on that host. The default 1.3.50 installer can otherwise write native `plugins` to a V1 config. The reporter independently confirmed the original V1 `stale_write` foreground abort fixed in 1.3.50, including a real HTTP 200 replay and 50/50 stress messages. Broader native V2 validation stays tracked in #277/#283. See [the reporter's retest](https://github.com/ByBrawe/opencode-goal/issues/275#issuecomment-6548957617).
+
 On current main, a new configuration defaults to native `plugins` and the plugin's `/goalx` command. An existing unambiguous V1 `plugin` or V2 `plugins` configuration is preserved. If both dialects are present, select the target explicitly. This config-dialect selection is an unreleased main behavior until published. No OpenCode executable is launched to guess a dialect from PATH.
 
 - `opencode-goal --native-v2` explicitly selects V2.
@@ -129,7 +131,7 @@ and it can fall back to persisted Goal timestamps.
 
 Historical release tests are described in [1.3.50 release notes](releases/1.3.50.md). They do not establish current main compatibility. Automated CI workflows and package test/canary entrypoints have been retired. Check the intended source with `npm run release:check` locally; that checks types, clean build and package contents, not a real host.
 
-For each new SDK/host release, verify the exact host tag, public lifecycle, command/inbox, compaction and restart behavior, and matching OpenTUI/Solid versions. Current main declares optional OpenTUI peers >=0.8.0 <0.10; older peer support must not be inferred from 1.3.50's range. Windows Desktop, macOS, WSL, ARM64 and remote hosts still require explicit real-host evidence ([#277](https://github.com/ByBrawe/opencode-goal/issues/277), [#283](https://github.com/ByBrawe/opencode-goal/issues/283)). Do not claim the original stale-write or silent-stall report resolved merely because a source change or local module check passed. Record the actual host/version and exact source commit for every verified result.
+For each new SDK/host release, verify the exact host tag, public lifecycle, command/inbox, compaction and restart behavior, and matching OpenTUI/Solid versions. Current main declares optional OpenTUI peers >=0.8.0 <0.10; older peer support must not be inferred from 1.3.50's range. Windows Desktop, macOS, WSL, ARM64 and remote hosts still require explicit real-host evidence ([#277](https://github.com/ByBrawe/opencode-goal/issues/277), [#283](https://github.com/ByBrawe/opencode-goal/issues/283)). The original V1 stale-write incident has a published-package reporter replay; do not extrapolate that verdict to current-main V2 or the separate silent-stall report. Record the actual host/version and exact source commit for every verified result.
 
 ## Official references
 

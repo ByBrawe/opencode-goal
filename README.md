@@ -20,13 +20,13 @@ If you are looking for an **OpenCode autonomous agent**, **persistent goal mode*
 
 ## Install or update
 
-Recommended one-command install:
+Recommended one-command install for OpenCode 2:
 
 ```bash
 npx -y @bybrawe/opencode-goal@latest
 ```
 
-Run the same command again whenever you want to update.
+Run the same command again whenever you want to update on OpenCode 2. For OpenCode 1.x, use `npx -y @bybrawe/opencode-goal@latest --legacy-v1` explicitly and verify `/goal status`. The published 1.3.50 installer defaults to the native dialect without a version hint; current-main config-dialect preservation is not yet published.
 
 Or install the installer globally:
 

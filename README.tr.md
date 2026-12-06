@@ -20,13 +20,13 @@ Bir **OpenCode autonomous agent**, **persistent goal mode**, **multi-turn coding
 
 ## Kurulum veya güncelleme
 
-Önerilen tek komutlu kurulum:
+OpenCode 2 için önerilen tek komutlu kurulum:
 
 ```bash
 npx -y @bybrawe/opencode-goal@latest
 ```
 
-Güncellemek istediğinizde aynı komutu yeniden çalıştırın.
+OpenCode 2 üzerinde güncellemek için aynı komutu yeniden çalıştırın. OpenCode 1.x için `npx -y @bybrawe/opencode-goal@latest --legacy-v1` kullanın ve `/goal status` ile doğrulayın. Yayımlanmış 1.3.50, açık sürüm ipucu yoksa native V2 seçer; mevcut yapılandırma türünü koruyan main düzeltmesi henüz yayımlanmadı.
 
 Alternatif olarak installer'ı global kurabilirsiniz:
 
@@ -409,18 +409,14 @@ npx -y @bybrawe/opencode-loop@latest
 npx -y @bybrawe/opencode-goal@latest
 ```
 
-Loop üzerinden isteğe bağlı birleşik kurulum:
-
-```bash
-npx -y @bybrawe/opencode-loop@latest --with-goals
-```
+Loop 0.6.10 ve GoalX 1.3.50 bağımsız kurulur, güncellenir ve kaldırılır. Eski `--with-goals` ve `--with-loop-goals` seçenekleri kaldırıldı; kullanmayın.
 
 Önerilen görev ayrımı:
 
 - **OpenCode Goals** — kalıcı `/goalx` contracts, host evidence, completion verification, false-completion protection, revision isolation, restart recovery ve ordered Goals.
 - **OpenCode Loop** — `/loop`, scheduled command/shell jobs, compaction scheduling ve timer/idle-driven repetition altyapısı.
 
-Loop'un eski deneysel `/loop-goal*` komutları artık varsayılan olarak kurulmaz. Yalnızca uyumluluk için `--with-loop-goals` ile açıkça etkinleştirilebilir; yeni kurulumlarda bunun yerine bu ayrı Goal eklentisini kullanın.
+Eski `/loop-goal*` komutları güncel Loop kurulumunda etkinleştirilmez. OpenCode 2.2.1+ yerleşik `/goal` komutunu sağlar; bu ayrı eklenti `/goalx` kullanır.
 
 Aynı OpenCode session'ında aynı iş üzerinde `/goalx` ile prompt üreten bir Loop'u birlikte çalıştırmayın. İkisi de autonomous continuation yapabilir ve tur başlatmak için yarışabilir. Ayrı session kullanın veya Goal bitene kadar prompt loop'u pause/remove edin.
 
@@ -432,7 +428,7 @@ npm paketi:
 @bybrawe/opencode-goal
 ```
 
-Repository; deterministic regression tests, adversarial eval'ler, minimum/current OpenCode compatibility lane'leri, real-host lifecycle/semantic/Todo/steering canary'leri, restart recovery testleri, cross-platform package smoke testleri, dedicated server-entry regression coverage ve installer/update/uninstall testleri içerir.
+Depodaki geçmiş regresyon ve gerçek-host kanıtları yalnızca kaydedilmiş sürümler için geçerlidir. Otomatik GitHub Actions kaldırıldı; `npm run release:check` yerel tip, derleme ve paket kontrolüdür. Güncel SDK, Desktop ve farklı platformların gerçek-host doğrulaması ayrıdır.
 
 Release geçmişi için [CHANGELOG.md](./CHANGELOG.md), release süreci için [RELEASING.md](./RELEASING.md) dosyasına bakın.
 

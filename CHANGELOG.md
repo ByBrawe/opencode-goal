@@ -4,6 +4,8 @@ All notable changes to **OpenCode Goals** are documented here.
 
 ## 1.4.0 — release candidate (not published)
 
+- Reject empty explicit verifier proof, duplicate completion identities and missing structured objective/check contracts. Bind completion snapshots to session, objective, constraints and requirement source (#281).
+
 - Distinguish unavailable Goal dashboard measurements from explicit zero/unlimited values; refuse malformed displayed metrics and recheck shard path identities (#268/#282).
 
 - Target OpenCode SDK 2.4.4 and optional OpenTUI 0.8.x–0.9.x peers; earlier host compatibility must be checked separately. Native renderer and target host verification remain required.

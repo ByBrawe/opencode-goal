@@ -15,6 +15,21 @@ function verifierReferencesCurrent(goal: GoalState, requirement: GoalRequirement
   let references: unknown
   try { references = JSON.parse(encoded) } catch { return false }
   if (!Array.isArray(references)) return false
+
+  // An explicit empty reference list needs actual recorded content proof.
+  // Legacy records without an explicit host reference list stay readable.
+  const encodedSnapshots = item.metadata?.fileSnapshots
+  let snapshots: unknown[] = []
+  if (encodedSnapshots !== undefined) {
+    if (typeof encodedSnapshots !== "string") return false
+    let decoded: unknown
+    try { decoded = JSON.parse(encodedSnapshots) } catch { return false }
+    if (!Array.isArray(decoded)) return false
+    snapshots = decoded
+  }
+  const artifacts = snapshots.map(receiptArtifact)
+  if (artifacts.some(artifact => artifact === undefined)) return false
+  if (references.length === 0 && !artifacts.some(artifact => validDigest(artifact?.sha256))) return false
   return references.every((id: unknown) => {
     if (typeof id !== "string" || !id.trim()) return false
     const host = goal.evidence.find(record => record.id === id)
@@ -22,7 +37,7 @@ function verifierReferencesCurrent(goal: GoalState, requirement: GoalRequirement
       host.passed === true && latest.get(verificationKey(host)) === host
     if (id === `goal-runtime-turns-r${goal.revision}` || id === `goal-runtime-progress-r${goal.revision}`) return true
     if (!id.startsWith(`goal-absent-r${goal.revision}-`)) return false
-    return readReceiptArray(item.metadata?.fileSnapshots).some(raw => {
+    return snapshots.some(raw => {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false
       const snapshot = raw as { path?: unknown; absent?: unknown }
       if (snapshot.absent !== true || typeof snapshot.path !== "string" || !snapshot.path.trim()) return false
@@ -59,6 +74,30 @@ export function auditCompletion(goal: GoalState): CompletionAudit {
 
   const reasons: string[] = []
   const missingRequirementIDs: string[] = []
+  // The persistent store already rejects duplicate IDs and empty required
+  // contracts. The public completion API must fail closed as well.
+  const uniqueIDs = (items: Array<{id: string}>): boolean =>
+    Array.isArray(items) && items.every(item => item && typeof item.id === "string" && !!item.id.trim()) &&
+    new Set(items.map(item => item.id)).size === items.length
+  if (!uniqueIDs(goal.requirements) || !uniqueIDs(goal.evidence)) {
+    return { ok: false, reasons: ["completion contract or evidence has missing/duplicate identities"], missingRequirementIDs }
+  }
+  const required = goal.requirements.filter(item => item.required === true)
+  if (required.length === 0) {
+    return { ok: false, reasons: ["completion requires at least one required contract"], missingRequirementIDs }
+  }
+  // Structured goals need an objective anchor. Accept the exact source-less
+  // legacy objective too (e.g. if a newer host added a structured constraint).
+  if (goal.requirements.some(item => item.source !== undefined) &&
+      !required.some(item => (item.source === "objective" || item.source === undefined) &&
+        item.verification === "semantic" && item.text === "Objective achieved: " + goal.objective)) {
+    reasons.push("the structured Goal objective is missing or no longer matches its required contract")
+  }
+  for (const command of goal.checks) {
+    if (!required.some(item => item.verification === "command" && item.command === command)) {
+      reasons.push("a configured verification command has no matching required contract: " + command)
+    }
+  }
   const latest = latestVerificationEvidence(goal.revision, goal.evidence)
 
   if (!["active", "paused", "waiting_user", "blocked", "budget_limited", "usage_limited"].includes(goal.status)) {
@@ -69,7 +108,7 @@ export function auditCompletion(goal: GoalState): CompletionAudit {
     reasons.push(`current native Todo plan still has unfinished work: ${goal.todoPlan.pending} pending, ${goal.todoPlan.inProgress} in progress`)
   }
 
-  for (const requirement of goal.requirements.filter((item) => item.required)) {
+  for (const requirement of required) {
     if (requirement.status !== "proven") {
       missingRequirementIDs.push(requirement.id)
       reasons.push(`requirement is not proven: ${requirement.text}`)
@@ -198,7 +237,10 @@ export function completeGoal(goal: GoalState, summary: string, now = Date.now())
 export function completionSnapshotIdentity(goal: GoalState): string {
   return JSON.stringify({
     id: goal.id,
+    sessionID: goal.sessionID,
     revision: goal.revision,
+    objective: goal.objective,
+    constraints: goal.constraints ?? [],
     status: goal.status,
     completionMode: goal.completionMode ?? "verified",
     requirements: goal.requirements.map((item) => ({
@@ -208,6 +250,7 @@ export function completionSnapshotIdentity(goal: GoalState): string {
       status: item.status,
       evidenceIDs: item.evidenceIDs,
       verification: item.verification,
+      source: item.source ?? null,
       command: item.command ?? null,
       file: item.file ?? null,
       contains: item.contains ?? null,

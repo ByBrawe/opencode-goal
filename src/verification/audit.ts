@@ -2,24 +2,17 @@ import { createHash } from "node:crypto"
 import type { CompletionAudit, EvidenceRecord, GoalClosureReceipt, GoalRequirement, GoalState } from "../domain/types.js"
 import { todoPlanIsCurrent } from "../runtime/todo-plan.js"
 
-function latestVerificationEvidence(goal: GoalState): EvidenceRecord[] {
-  const latest = new Map<string, EvidenceRecord>()
-  for (const item of goal.evidence) {
-    if (item.goalRevision !== goal.revision || !["host", "verifier"].includes(item.trust) || item.kind === "agent_note") continue
-    const key = `${item.kind}\u0000${item.source ?? ""}\u0000${[...item.requirementIDs].sort().join(",")}`
-    const previous = latest.get(key)
-    if (!previous || item.createdAt >= previous.createdAt) latest.set(key, item)
-  }
-  return [...latest.values()]
-}
+import { latestVerificationEvidence, verificationKey } from "./retention.js"
 
-function requirementProof(goal: GoalState, requirement: GoalRequirement): EvidenceRecord[] {
+function requirementProof(goal: GoalState, requirement: GoalRequirement, latest: ReadonlyMap<string, EvidenceRecord>): EvidenceRecord[] {
   return requirement.evidenceIDs
     .map((id) => goal.evidence.find((item) => item.id === id))
     .filter((item): item is NonNullable<typeof item> => Boolean(item))
     .filter((item) => {
       if (item.goalRevision !== goal.revision || item.passed !== true || item.trust === "agent" ||
           item.kind === "agent_note" || !item.requirementIDs.includes(requirement.id)) return false
+      // A superseded proof pointer cannot attest a newer check or verdict.
+      if ((item.trust === "host" || item.trust === "verifier") && latest.get(verificationKey(item)) !== item) return false
       if (requirement.verification === "command") return item.trust === "host" && item.kind === "command" && item.source === requirement.command && item.metadata?.exitCode === 0 && validDigest(item.metadata?.outputSha256)
       if (requirement.verification === "file") return item.trust === "host" && item.kind === "file" && item.source === requirement.file && item.metadata?.exists === true && item.metadata?.regularFile === true && validDigest(item.metadata?.sha256) && (requirement.contains === undefined || item.metadata?.contains === requirement.contains)
       return item.trust === "verifier" || item.trust === "user"
@@ -37,6 +30,7 @@ export function auditCompletion(goal: GoalState): CompletionAudit {
 
   const reasons: string[] = []
   const missingRequirementIDs: string[] = []
+  const latest = latestVerificationEvidence(goal.revision, goal.evidence)
 
   if (!["active", "paused", "waiting_user", "blocked", "budget_limited", "usage_limited"].includes(goal.status)) {
     reasons.push(`goal status ${goal.status} cannot enter completion audit`)
@@ -52,14 +46,14 @@ export function auditCompletion(goal: GoalState): CompletionAudit {
       reasons.push(`requirement is not proven: ${requirement.text}`)
       continue
     }
-    const currentEvidence = requirementProof(goal, requirement)
+    const currentEvidence = requirementProof(goal, requirement, latest)
     if (currentEvidence.length === 0) {
       missingRequirementIDs.push(requirement.id)
       reasons.push(`requirement has no current trusted evidence: ${requirement.text}`)
     }
   }
 
-  const currentFailures = latestVerificationEvidence(goal).filter((item) => item.passed === false)
+  const currentFailures = [...latest.values()].filter((item) => item.passed === false)
   if (currentFailures.length > 0) reasons.push(`${currentFailures.length} current verification result(s) are failing`)
 
   return { ok: reasons.length === 0, reasons, missingRequirementIDs: [...new Set(missingRequirementIDs)] }
@@ -128,15 +122,16 @@ function receiptObservation(item: EvidenceRecord): ReceiptObservation {
  * model calls, filesystem reads or authorization decisions happen here. */
 function closureReceipt(goal: GoalState, now: number): GoalClosureReceipt {
   const selected = new Map<string, EvidenceRecord>()
+  const latest = latestVerificationEvidence(goal.revision, goal.evidence)
   const requirements = goal.requirements.filter(item => item.required).map(requirement => {
-    const proof = requirementProof(goal, requirement)
+    const proof = requirementProof(goal, requirement, latest)
     for (const item of proof) selected.set(item.id, item)
     return { requirementID: requirement.id, verification: requirement.verification, evidenceIDs: [...new Set(proof.map(item => item.id))] }
   })
   // Include the current passing configured checks and host observations
   // actually referenced by the verifier, where retained in the Goal ledger.
   // Synthetic runtime/absence references stay as IDs, not invented observations.
-  for (const item of latestVerificationEvidence(goal)) {
+  for (const item of latest.values()) {
     if (item.trust === "host" && item.kind === "command" && item.passed === true && goal.checks.includes(item.source ?? "")) selected.set(item.id, item)
   }
   const hostIDs = new Set([...selected.values()].flatMap(item => receiptObservation(item).hostEvidenceIDs ?? []))

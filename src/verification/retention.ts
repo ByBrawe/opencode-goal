@@ -2,8 +2,28 @@ import type { EvidenceRecord, GoalState } from "../domain/types.js"
 
 export const EVIDENCE_RETENTION_LIMIT = 500
 
-function verificationKey(item: EvidenceRecord): string {
-  return `${item.kind}\u0000${item.source ?? ""}\u0000${[...item.requirementIDs].sort().join(",")}`
+/** A semantic verdict belongs to a requirement, regardless of the medium
+ * used to prove it. Other host/verifier checks retain their distinct kinds.
+ * Keep trust and requirement ID boundaries explicit, including in retention. */
+export function verificationKey(item: EvidenceRecord): string {
+  const kind = item.trust === "verifier" && item.source === "semantic-verifier" &&
+    (item.kind === "file" || item.kind === "runtime") ? "semantic-verdict" : item.kind
+  return JSON.stringify([item.trust, kind, item.source ?? null, [...new Set(item.requirementIDs)].sort()])
+}
+
+/** Single definition of the current result used by both retention and audit.
+ * For equal timestamps, the later ledger entry supersedes the earlier one. */
+export function latestVerificationEvidence(revision: number, evidence: EvidenceRecord[]): Map<string, EvidenceRecord> {
+  const latest = new Map<string, EvidenceRecord>()
+  for (const item of evidence) {
+    if (item.goalRevision !== revision) continue
+    if (item.trust !== "host" && item.trust !== "verifier") continue
+    if (item.kind === "agent_note") continue
+    const key = verificationKey(item)
+    const previous = latest.get(key)
+    if (!previous || item.createdAt >= previous.createdAt) latest.set(key, item)
+  }
+  return latest
 }
 
 /**
@@ -38,15 +58,7 @@ export function retainEvidenceRecords(
     }
   }
 
-  const latestVerification = new Map<string, EvidenceRecord>()
-  for (const item of evidence) {
-    if (item.goalRevision !== goal.revision) continue
-    if (item.trust !== "host" && item.trust !== "verifier") continue
-    if (item.kind === "agent_note") continue
-    const key = verificationKey(item)
-    const previous = latestVerification.get(key)
-    if (!previous || item.createdAt >= previous.createdAt) latestVerification.set(key, item)
-  }
+  const latestVerification = latestVerificationEvidence(goal.revision, evidence)
   for (const item of latestVerification.values()) pinned.add(item.id)
 
   // The accepted semantic verdict can cite a passing host command/file

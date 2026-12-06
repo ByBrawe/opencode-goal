@@ -4,6 +4,34 @@ import { todoPlanIsCurrent } from "../runtime/todo-plan.js"
 
 import { latestVerificationEvidence, verificationKey } from "./retention.js"
 
+// Retained host references must still identify a current passing observation.
+// Synthetic runtime and deletion observations are not persisted in the ledger;
+// recognize only their current-revision identities, binding absence references
+// to the exact requirement and recorded path. Legacy metadata may omit the list.
+function verifierReferencesCurrent(goal: GoalState, requirement: GoalRequirement, item: EvidenceRecord, latest: ReadonlyMap<string, EvidenceRecord>): boolean {
+  const encoded = item.metadata?.hostEvidenceIDs
+  if (encoded === undefined) return true
+  if (typeof encoded !== "string") return false
+  let references: unknown
+  try { references = JSON.parse(encoded) } catch { return false }
+  if (!Array.isArray(references)) return false
+  return references.every((id: unknown) => {
+    if (typeof id !== "string" || !id.trim()) return false
+    const host = goal.evidence.find(record => record.id === id)
+    if (host) return host.goalRevision === goal.revision && host.trust === "host" &&
+      host.passed === true && latest.get(verificationKey(host)) === host
+    if (id === `goal-runtime-turns-r${goal.revision}` || id === `goal-runtime-progress-r${goal.revision}`) return true
+    if (!id.startsWith(`goal-absent-r${goal.revision}-`)) return false
+    return readReceiptArray(item.metadata?.fileSnapshots).some(raw => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false
+      const snapshot = raw as { path?: unknown; absent?: unknown }
+      if (snapshot.absent !== true || typeof snapshot.path !== "string" || !snapshot.path.trim()) return false
+      const key = sha256([goal.id, goal.revision, requirement.id, snapshot.path].join("\0")).slice(0, 18)
+      return id === `goal-absent-r${goal.revision}-${key}`
+    })
+  })
+}
+
 function requirementProof(goal: GoalState, requirement: GoalRequirement, latest: ReadonlyMap<string, EvidenceRecord>): EvidenceRecord[] {
   return requirement.evidenceIDs
     .map((id) => goal.evidence.find((item) => item.id === id))
@@ -13,6 +41,7 @@ function requirementProof(goal: GoalState, requirement: GoalRequirement, latest:
           item.kind === "agent_note" || !item.requirementIDs.includes(requirement.id)) return false
       // A superseded proof pointer cannot attest a newer check or verdict.
       if ((item.trust === "host" || item.trust === "verifier") && latest.get(verificationKey(item)) !== item) return false
+      if (item.trust === "verifier" && !verifierReferencesCurrent(goal, requirement, item, latest)) return false
       if (requirement.verification === "command") return item.trust === "host" && item.kind === "command" && item.source === requirement.command && item.metadata?.exitCode === 0 && validDigest(item.metadata?.outputSha256)
       if (requirement.verification === "file") return item.trust === "host" && item.kind === "file" && item.source === requirement.file && item.metadata?.exists === true && item.metadata?.regularFile === true && validDigest(item.metadata?.sha256) && (requirement.contains === undefined || item.metadata?.contains === requirement.contains)
       return item.trust === "verifier" || item.trust === "user"

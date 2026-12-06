@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { promises as fs } from "node:fs"
 import path from "node:path"
 import type { EvidenceRecord, GoalState } from "../domain/types.js"
+import { latestVerificationEvidence } from "./retention.js"
 import type { SemanticEvidenceRef, SemanticFileSnapshot, SemanticRequirementResult } from "./semantic.js"
 import { explicitFileTargets, requestsDeletion } from "./semantic-targets.js"
 import { artifactText, readArtifactSnapshot } from "./artifact-snapshot.js"
@@ -53,8 +54,12 @@ export function semanticVerifierHostEvidence(goal: GoalState, currentMessageID?:
       metadata: { mutations, progressRevision: goal.progressRevision },
     },
   ]
+  // Present only the latest passing result for each verification identity.
+  // Preserve ledger order before applying the context budget; a superseded
+  // pass is not evidence even when the newer result is unknown or failed.
+  const current = new Set(latestVerificationEvidence(goal.revision, goal.evidence).values())
   const persisted = goal.evidence
-    .filter((item) => item.goalRevision === goal.revision && item.trust === "host" && item.passed === true)
+    .filter((item) => current.has(item) && item.trust === "host" && item.passed === true)
     .slice(-28)
   return [...runtime, ...persisted]
 }

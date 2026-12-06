@@ -71,27 +71,40 @@ function run(command: string, cwd: string, timeoutMs: number): Promise<{ code: n
     child.stderr?.on("data", append)
     let timedOut = false
     let settled = false
-    let termination: Promise<void> | undefined
     const timeoutOutcome = () => ({ code: 124, output: `${output}\nConfigured check timed out after ${timeoutMs} ms.` })
+    // Descendants can escape a process group or keep stdout/stderr open
+    // after the shell has exited. Never make completion of the timeout
+    // depend on a future child close event.
+    const settle = (result: { code: number; output: string }) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(result)
+    }
+    const finishTimeout = () => {
+      if (settled) return
+      // Abandon only our local read ends; this is not proof that a descendant
+      // outside the owned process group has stopped.
+      try { child.stdout?.destroy() } catch {}
+      try { child.stderr?.destroy() } catch {}
+      try { child.unref() } catch {}
+      settle(timeoutOutcome())
+    }
     const timer = setTimeout(() => {
-      // A shell can handle SIGTERM and exit successfully. Once the deadline
-      // has expired, no later exit code can constitute passing evidence.
       timedOut = true
-      termination = terminateCheckTree(child)
+      // The termination helper is itself bounded (POSIX escalation or
+      // Windows taskkill watchdog). Use one settlement path even when close
+      // or error races with the cleanup. A synchronous helper error must not
+      // leave verification waiting either.
+      void Promise.resolve().then(() => terminateCheckTree(child)).then(finishTimeout, finishTimeout)
     }, timeoutMs)
-    child.once("error", async (error: Error) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      await termination
-      resolve(timedOut ? timeoutOutcome() : { code: 1, output: `${output}\n${error.message}` })
+    child.once("error", (error: Error) => {
+      if (timedOut) return // cleanup owns the terminal outcome
+      settle({ code: 1, output: `${output}\n${error.message}` })
     })
-    child.once("close", async (code: number | null) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      await termination
-      resolve(timedOut ? timeoutOutcome() : { code: typeof code === "number" ? code : 1, output })
+    child.once("close", (code: number | null) => {
+      if (timedOut) return
+      settle({ code: typeof code === "number" ? code : 1, output })
     })
   })
 }

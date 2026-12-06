@@ -4,6 +4,8 @@ All notable changes to **OpenCode Goals** are documented here.
 
 ## 1.4.0 — release candidate (not published)
 
+- Bound timed-out configured check settlement independently of child close/pipe events, retaining exit 124 as failed evidence (#282/#281).
+
 - Reject empty explicit verifier proof, duplicate completion identities and missing structured objective/check contracts. Bind completion snapshots to session, objective, constraints and requirement source (#281).
 
 - Distinguish unavailable Goal dashboard measurements from explicit zero/unlimited values; refuse malformed displayed metrics and recheck shard path identities (#268/#282).

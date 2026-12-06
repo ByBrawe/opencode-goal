@@ -2,7 +2,7 @@ import type {
   GoalInfrastructureRecoveryKind,
   GoalState,
 } from "../domain/types.js"
-import { isProviderPromptOverflowError } from "./limits.js"
+import { classifyInfrastructureFailure, isProviderPromptOverflowError } from "./limits.js"
 
 export const DEFAULT_INFRASTRUCTURE_RETRY_BASE_MS = 15_000
 export const DEFAULT_INFRASTRUCTURE_RETRY_MAX_MS = 5 * 60_000
@@ -24,7 +24,7 @@ function textOf(value: unknown): string {
   if (value instanceof Error) return `${value.name}: ${value.message}`
   if (typeof value === "string") return value
   try {
-    return JSON.stringify(value)
+    return JSON.stringify(value) ?? String(value)
   } catch {
     return String(value)
   }
@@ -35,6 +35,8 @@ export function isTransientInfrastructureError(value: unknown): boolean {
   // backoff. Treat it separately so session.status=retry does not trap the Goal
   // in an endless provider_retry loop.
   if (isProviderPromptOverflowError(value)) return false
+  const classification = classifyInfrastructureFailure(value)
+  if (classification !== undefined) return classification === "transient"
   const text = textOf(value)
   return TRANSIENT_PATTERNS.some((pattern) => pattern.test(text))
 }
@@ -107,6 +109,10 @@ export function legacyInfrastructureRecovery(goal: GoalState): {
   reason: string
 } | undefined {
   const stopReason = String(goal.stopReason ?? "")
+  // Historical verifier/dispatch pause markers must not re-arm a Goal whose
+  // recorded failure explicitly requires new credentials, permission or quota.
+  const classification = classifyInfrastructureFailure(stopReason)
+  if (classification !== undefined && classification !== "transient") return undefined
   if (goal.status === "paused" && stopReason.startsWith(LEGACY_VERIFIER_PREFIX)) {
     return { kind: "semantic_verifier", reason: stopReason.slice(LEGACY_VERIFIER_PREFIX.length).trim() || stopReason }
   }

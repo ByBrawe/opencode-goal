@@ -15,7 +15,7 @@ The recovery layer recognizes transient infrastructure signals such as:
 - transient Goal-owned continuation prompt transport failures;
 - transient restart-recovery prompt failures.
 
-Authentication/configuration failures and ordinary project blockers are not automatically converted into recovery.
+Authentication/configuration failures and ordinary project blockers are not automatically converted into recovery. Native OpenCode 2.4.4 structured authentication, permission rejection, quota/budget limit and permanent provider errors take precedence over incidental retry/timeout text or a contradictory retryable flag. Explicit rate-limit, transport, internal and timeout failures remain eligible for the existing backoff when no stop signal is present. Old verifier pause records that explicitly describe a credential/permission/quota failure are not automatically re-armed.
 
 ## Recovery state
 

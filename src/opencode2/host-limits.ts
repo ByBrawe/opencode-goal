@@ -1,5 +1,6 @@
 import type { GoalState } from "../domain/types.js"
 import {
+  classifyInfrastructureFailure,
   fatalProviderReason,
   pauseForFatalProviderError,
   providerPromptOverflowReason,
@@ -38,8 +39,7 @@ function firstString(...values: unknown[]): string | undefined {
 }
 
 function numeric(value: unknown): number | undefined {
-  const number = Number(value)
-  return Number.isFinite(number) ? number : undefined
+  return typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined
 }
 
 export function createOpenCode2HostLimitRuntime(): OpenCode2HostLimitRuntime {
@@ -121,21 +121,16 @@ export function repeatedOpenCode2CompactionReason(): string {
 
 export function normalizeOpenCode2ProviderFailure(error: unknown): HostSessionError {
   const item = record(error)
-  const type = firstString(item?.type)
-  const status = numeric(item?.status)
-  const message = firstString(item?.message) ?? JSON.stringify(error)
-  const providerID = firstString(item?.providerID, record(item?.data)?.providerID)
-  const signature = (type ?? "") + " " + message
-  const retryable = status === 408
-    || status === 425
-    || status === 429
-    || (status !== undefined && status >= 500)
-    || /retry|rate.?limit|overload|temporar|timeout|network|connection/i.test(signature)
+  const data = record(item?.data)
+  const status = numeric(item?.status) ?? numeric(item?.statusCode) ?? numeric(data?.statusCode) ?? numeric(data?.status)
+  const message = firstString(item?.message, data?.message, typeof error === "string" ? error : undefined) ?? (() => {
+    try { return JSON.stringify(error) ?? String(error) } catch { return String(error) }
+  })()
+  const providerID = firstString(item?.providerID, data?.providerID)
+  const retryable = isTransientInfrastructureError(error)
 
   return {
-    name: /auth|credential|unauthori[sz]ed|forbidden/i.test(signature)
-      ? "ProviderAuthError"
-      : "APIError",
+    name: classifyInfrastructureFailure(error) === "auth" ? "ProviderAuthError" : "APIError",
     data: {
       ...(providerID ? { providerID } : {}),
       message,
@@ -153,6 +148,13 @@ export function classifyOpenCode2ExecutionFailure(
   if (goal.status !== "active") return { kind: "ignore", goal }
 
   const normalized = normalizeOpenCode2ProviderFailure(error)
+  const classification = classifyInfrastructureFailure(error)
+  // Credential, permission and quota stops must not be relabelled as
+  // context overflow or network recovery by incidental provider text.
+  if (classification === "auth" || classification === "permission" || classification === "limit") {
+    const reason = fatalProviderReason(normalized) ?? `Provider request requires user review (${classification}): ${normalized.data?.message ?? "Provider request failed"}`
+    return { kind: "fatal", reason, goal: pauseForFatalProviderError(goal, reason, now) }
+  }
   const overflow = providerPromptOverflowReason(normalized, goal)
   if (overflow) {
     return {
@@ -166,7 +168,7 @@ export function classifyOpenCode2ExecutionFailure(
     }
   }
 
-  if (isTransientInfrastructureError(normalized)) {
+  if (isTransientInfrastructureError(error)) {
     const reason = normalized.data?.message ?? "Transient provider failure"
     return {
       kind: "transient",
@@ -179,7 +181,7 @@ export function classifyOpenCode2ExecutionFailure(
     }
   }
 
-  const fatal = fatalProviderReason(normalized)
+  const fatal = fatalProviderReason(normalized) ?? (classification === "permanent" ? `Provider request requires user review: ${normalized.data?.message ?? "Provider request failed"}` : undefined)
   if (fatal) {
     return {
       kind: "fatal",

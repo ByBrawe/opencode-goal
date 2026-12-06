@@ -53,10 +53,48 @@ function errorText(value: unknown): string {
   if (value instanceof Error) return `${value.name}: ${value.message}`
   if (typeof value === "string") return value
   try {
-    return JSON.stringify(value)
+    return JSON.stringify(value) ?? String(value)
   } catch {
     return String(value)
   }
+}
+
+export type InfrastructureFailureClass = "auth" | "permission" | "limit" | "permanent" | "transient"
+
+/** Native structured error types and explicit credential/permission/usage
+ * failures outrank vague words such as "retry", "timeout" or "unavailable".
+ * Unknown transport shapes may still use the historical textual fallback. */
+export function classifyInfrastructureFailure(value: unknown): InfrastructureFailureClass | undefined {
+  const object = (candidate: unknown): Record<string, unknown> | undefined =>
+    candidate && typeof candidate === "object" && !Array.isArray(candidate) ? candidate as Record<string, unknown> : undefined
+  const outer = object(value)
+  const wrapped = object(outer?.error)
+  const nodes = [outer, object(outer?.data), wrapped, object(wrapped?.data)]
+  const tags = nodes.flatMap(node => [node?.type, node?.name, node?.code, node?._tag])
+    .filter((tag): tag is string => typeof tag === "string").map(tag => tag.trim().toLowerCase())
+  const statuses = nodes.flatMap(node => [node?.status, node?.statusCode])
+    .filter((status): status is number => typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599)
+  // Structured errors and Error instances often carry their useful text in
+  // non-enumerable fields. Do not depend solely on JSON.stringify(Error).
+  const message = [typeof value === "string" ? value : "", ...nodes.map(node => node?.message)]
+    .filter((text): text is string => typeof text === "string").join(" ")
+  const has = (set: readonly string[]) => tags.some(tag => set.includes(tag))
+  if (statuses.some(status => status === 401 || status === 403) ||
+      has(["provider.auth", "providerautherror", "authentication", "authenticationerror", "unauthorized", "forbidden", "invalid_api_key"]) ||
+      /\b(?:HTTP\s*(?:status\s*)?[:=]?\s*(?:401|403)|unauthori[sz]ed|forbidden|invalid API key|authentication (?:failed|required|expired|error)|(?:expired|revoked|invalid|missing) (?:API )?(?:credentials?|access tokens?)|(?:credentials?|access tokens?) (?:expired|revoked|invalid))\b/i.test(message)) return "auth"
+  if (has(["permission.rejected", "permission.denied", "permissiondeniederror"]) ||
+      /\b(?:permission (?:denied|rejected|revoked)|access denied)\b/i.test(message)) return "permission"
+  if (statuses.includes(402) ||
+      has(["provider.quota", "provider.free-limit", "provider.budget-limit", "provider.model-budget-limit",
+        "provider.go-limit", "provider.chatgpt-limit", "provider.chatgpt-workspace-limit", "insufficient_quota", "quotaexceeded"]) ||
+      /\b(?:insufficient[_ ]quota|quota exceeded|(?:usage|spend|budget) limit reached|payment required)\b/i.test(message)) return "limit"
+  if (has(["provider.invalid-request", "provider.unsupported-operation", "provider.no-route",
+        "provider.content-filter", "provider.invalid-output", "provider.unknown"]) ||
+      statuses.some(status => status >= 400 && status < 500 && ![408, 425, 429].includes(status))) return "permanent"
+  if (has(["provider.rate-limit", "provider.transport", "provider.internal", "provider.timeout"]) ||
+      statuses.some(status => [408, 425, 429].includes(status) || status >= 500)) return "transient"
+  if (nodes.some(node => node?.isRetryable === false)) return "permanent"
+  return undefined
 }
 
 export function isProviderPromptOverflowError(value: unknown): boolean {
@@ -120,12 +158,14 @@ export function fatalProviderReason(error: HostSessionError): string | undefined
   const data = error.data ?? {}
   const message = concise(data.message, 360) || "Provider request failed"
 
-  if (name === "ProviderAuthError") {
+  if (name === "ProviderAuthError" || classifyInfrastructureFailure(error) === "auth") {
     const provider = concise(data.providerID, 80)
     return `Provider authentication failed${provider ? ` (${provider})` : ""}: ${message}`
   }
 
-  if (name !== "APIError" || data.isRetryable !== false) return undefined
+  const classification = classifyInfrastructureFailure(error)
+  if (classification === "permission" || classification === "limit") return `Provider request requires user review: ${message}`
+  if (name !== "APIError" || (data.isRetryable !== false && classification !== "permanent")) return undefined
   const status = typeof data.statusCode === "number" ? data.statusCode : undefined
   if (status !== undefined && (status === 408 || status === 425 || status === 429 || status >= 500)) return undefined
   return `Provider request failed${status !== undefined ? ` (HTTP ${status})` : ""}: ${message}`

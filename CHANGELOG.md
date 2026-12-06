@@ -4,6 +4,8 @@ All notable changes to **OpenCode Goals** are documented here.
 
 ## 1.4.0 — release candidate (not published)
 
+- Distinguish unavailable Goal dashboard measurements from explicit zero/unlimited values; refuse malformed displayed metrics and recheck shard path identities (#268/#282).
+
 - Target OpenCode SDK 2.4.4 and optional OpenTUI 0.8.x–0.9.x peers; earlier host compatibility must be checked separately. Native renderer and target host verification remain required.
 - Bind model identity before reading the asynchronous V2 catalog; invalidate previous-model limits and pressure on a selection change even if the registry is empty or unavailable. Ignore missing or invalid catalog limits; retain known same-model limits without churn while the catalog loads.
 - Remove retired Actions YAML-dependent assertions, stop obsolete gate polling, allow an Unreleased heading ahead of the latest numeric version, and document manual local verification. Keep package/source identity checks and the product release checks; no workflow is restored.

@@ -25,10 +25,22 @@ function safeReadJson(root: string, file: string): ReadResult {
     const target = path.resolve(file)
     if (!isWithin(base, target)) return { state: "invalid" }
     const baseReal = realpathSync(base)
+    const rootInfo = lstatSync(baseReal)
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return { state: "invalid" }
     const relative = path.relative(base, target)
-    // Walk from the canonical root, including Windows short-name aliases.
-    // Each existing component is checked for junctions and symbolic links.
     let current = baseReal
+    const observed: Array<{file: string; dev: number; ino: number; directory: boolean}> = []
+    const samePath = () => {
+      if (realpathSync(base) !== baseReal) return false
+      const rootAfter = lstatSync(baseReal)
+      if (!rootAfter.isDirectory() || rootAfter.isSymbolicLink() || rootAfter.dev !== rootInfo.dev || rootAfter.ino !== rootInfo.ino) return false
+      for (const before of observed) {
+        const after = lstatSync(before.file)
+        if (after.isSymbolicLink() || before.dev !== after.dev || before.ino !== after.ino ||
+            (before.directory ? !after.isDirectory() : !after.isFile())) return false
+      }
+      return true
+    }
     const parts = relative.split(path.sep).filter(Boolean)
     for (const [index, part] of parts.entries()) {
       current = path.join(current, part)
@@ -36,21 +48,26 @@ function safeReadJson(root: string, file: string): ReadResult {
       try {
         stat = lstatSync(current)
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" }
+        // Only an initially missing component under unchanged ancestors
+        // is evidence of an absent shard. A changing path is unavailable.
+        if ((error as NodeJS.ErrnoException).code === "ENOENT" && samePath()) return { state: "missing" }
         return { state: "invalid" }
       }
       if (stat.isSymbolicLink() || (index === parts.length - 1 ? !stat.isFile() || stat.size > MAX_PANEL_SHARD_BYTES : !stat.isDirectory())) return { state: "invalid" }
+      observed.push({file: current, dev: stat.dev, ino: stat.ino, directory: stat.isDirectory()})
     }
     const raw = readBoundedStorageBytesSync(current, MAX_PANEL_SHARD_BYTES)
+    // Recheck the observed path after reading. A disappeared or replaced
+    // record must never produce an empty dashboard with available actions.
+    if (!samePath()) return { state: "invalid" }
     return { state: "valid", value: JSON.parse(new TextDecoder("utf-8",{fatal:true,ignoreBOM:false}).decode(raw)) }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing" }
+  } catch {
     return { state: "invalid" }
   }
 }
 
 function truncate(value: string, max = 48): string {
-  const text = value.replace(/\s+/g, " ").trim()
+  const text = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim()
   return text.length <= max ? text : `${text.slice(0, Math.max(1, max - 1))}…`
 }
 
@@ -82,8 +99,26 @@ function finiteNumber(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback
 }
 
+function observedNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+function metricValue(value: unknown, formatter: (value: number) => string): string {
+  const observed = observedNumber(value)
+  return observed === undefined ? "n/a" : formatter(observed)
+}
+
 function budgetValue(value: number | undefined, formatter: (value: number) => string): string {
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? formatter(value) : "∞"
+  const observed = observedNumber(value)
+  if (observed === undefined) return "n/a"
+  return observed === 0 ? "∞" : formatter(observed)
+}
+
+function validOptionalMetrics(value: unknown, keys: readonly string[]): boolean {
+  if (value === undefined) return true
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const record = value as Record<string, unknown>
+  return keys.every(key => record[key] === undefined || observedNumber(record[key]) !== undefined)
 }
 
 function validGoal(value: unknown, sessionID: string): value is {
@@ -129,9 +164,14 @@ function validGoal(value: unknown, sessionID: string): value is {
     && ["active","paused","waiting_user","blocked","budget_limited","usage_limited","handoff_pending","handed_off","completed"].includes(goal.status)
     && (goal.revision === undefined || (Number.isSafeInteger(goal.revision) && goal.revision >= 0))
     && (goal.completionMode === undefined || goal.completionMode === "verified" || goal.completionMode === "continuous")
+    && validOptionalMetrics(goal.usage, ["turns","tokens","cost","runtimeMs"])
+    && validOptionalMetrics(goal.budget, ["maxTurns","maxTokens","maxCost","maxRuntimeMs"])
+    && validOptionalMetrics(goal.todoPlan, ["total","pending","inProgress","completed","cancelled","observedAt"])
+    && (goal.stopReason === undefined || typeof goal.stopReason === "string")
+    && (goal.stalledTurns === undefined || observedNumber(goal.stalledTurns) !== undefined)
     && Array.isArray(goal.requirements) && goal.requirements.every((item: unknown) => item !== null && typeof item === "object" && !Array.isArray(item))
     && (goal.progressNotes === undefined || (Array.isArray(goal.progressNotes) && goal.progressNotes.every((item: unknown) => item !== null && typeof item === "object" && !Array.isArray(item))))
-    && (goal.todoPlan?.items === undefined || (Array.isArray(goal.todoPlan.items) && goal.todoPlan.items.every((item: unknown) => item !== null && typeof item === "object" && !Array.isArray(item))))
+    && (goal.todoPlan?.items === undefined || (Array.isArray(goal.todoPlan.items) && goal.todoPlan.items.every((item: any) => item !== null && typeof item === "object" && !Array.isArray(item) && (item.content === undefined || typeof item.content === "string") && (item.status === undefined || typeof item.status === "string"))))
 }
 
 function validSequence(value: unknown, sessionID: string): value is { sessionID: string; generation: number; items: Array<{ id: string; objective: string; activating?: boolean }> } {
@@ -176,28 +216,21 @@ function formatGoalSidebarSnapshot(sessionID: string, {goalRead, sequenceRead}: 
     const continuous = goal.completionMode === "continuous"
     const revision = Number.isSafeInteger(goal.revision) ? ` · r${goal.revision}` : ""
     lines.push(`${goal.status.toUpperCase()} · ${continuous ? "CONTINUOUS" : "VERIFIED"}${revision}`)
-    lines.push(`${goal.id.slice(0, 12)} · ${truncate(goal.objective, 40)}`)
+    lines.push(`${truncate(goal.id, 12)} · ${truncate(goal.objective, 40)}`)
 
-    const turns = finiteNumber(goal.usage?.turns)
-    const tokens = finiteNumber(goal.usage?.tokens)
-    const cost = finiteNumber(goal.usage?.cost)
-    const runtimeMs = finiteNumber(goal.usage?.runtimeMs)
-    const createdAt = typeof goal.createdAt === "number" && Number.isFinite(goal.createdAt) ? goal.createdAt : now
-    lines.push(`age ${compactDuration(Math.max(0, now - createdAt))} · model runtime ${compactDuration(runtimeMs)}`)
-    lines.push(`turns ${compactNumber(turns)}/${budgetValue(goal.budget?.maxTurns, compactNumber)} · tokens ${compactNumber(tokens)}/${budgetValue(goal.budget?.maxTokens, compactNumber)}`)
-    lines.push(`cost ${cost.toFixed(4)}/${budgetValue(goal.budget?.maxCost, (value) => value.toFixed(4))} · runtime cap ${budgetValue(goal.budget?.maxRuntimeMs, compactDuration)}`)
+    const createdAt = observedNumber(goal.createdAt)
+    const goalAge = createdAt !== undefined && createdAt > 0 && createdAt <= now ? compactDuration(now - createdAt) : "n/a"
+    lines.push(`age ${goalAge} · model runtime ${metricValue(goal.usage?.runtimeMs, compactDuration)}`)
+    lines.push(`turns ${metricValue(goal.usage?.turns, compactNumber)}/${budgetValue(goal.budget?.maxTurns, compactNumber)} · tokens ${metricValue(goal.usage?.tokens, compactNumber)}/${budgetValue(goal.budget?.maxTokens, compactNumber)}`)
+    lines.push(`cost ${metricValue(goal.usage?.cost, value => value.toFixed(4))}/${budgetValue(goal.budget?.maxCost, value => value.toFixed(4))} · runtime cap ${budgetValue(goal.budget?.maxRuntimeMs, compactDuration)}`)
 
     const provider = typeof goal.execution?.model?.providerID === "string" ? goal.execution.model.providerID : undefined
     const modelID = typeof goal.execution?.model?.modelID === "string" ? goal.execution.model.modelID : undefined
     const model = provider && modelID ? `${provider}/${modelID}` : modelID ?? provider ?? "unbound"
-    const lastRequestTokens = typeof goal.execution?.modelContext?.lastRequestTokens === "number" && Number.isFinite(goal.execution.modelContext.lastRequestTokens)
-      ? goal.execution.modelContext.lastRequestTokens
-      : undefined
-    const contextLimit = typeof goal.execution?.modelContext?.contextLimit === "number" && Number.isFinite(goal.execution.modelContext.contextLimit)
-      ? goal.execution.modelContext.contextLimit
-      : undefined
+    const lastRequestTokens = observedNumber(goal.execution?.modelContext?.lastRequestTokens)
+    const contextLimit = observedNumber(goal.execution?.modelContext?.contextLimit)
     const context = lastRequestTokens !== undefined || contextLimit !== undefined
-      ? ` · context ${compactNumber(lastRequestTokens ?? 0)}/${contextLimit ? compactNumber(contextLimit) : "?"}`
+      ? ` · context ${metricValue(lastRequestTokens, compactNumber)}/${contextLimit ? compactNumber(contextLimit) : "n/a"}`
       : ""
     lines.push(`model ${truncate(model, 44)}${context}`)
 
@@ -210,7 +243,7 @@ function formatGoalSidebarSnapshot(sessionID: string, {goalRead, sequenceRead}: 
     const todo = goal.todoPlan
     if (todo && typeof todo.total === "number") {
       const fresh = todo.goalRevision === goal.revision ? "" : " STALE"
-      lines.push(`plan${fresh} ${todo.completed ?? 0}/${todo.total} done · ${todo.inProgress ?? 0} active · ${todo.pending ?? 0} pending`)
+      lines.push(`plan${fresh} ${metricValue(todo.completed, compactNumber)}/${compactNumber(todo.total)} done · ${metricValue(todo.inProgress, compactNumber)} active · ${metricValue(todo.pending, compactNumber)} pending`)
       const current = todo.items?.find((item) => item.status === "in_progress")
       if (current?.content) lines.push(`→ ${truncate(current.content, 50)}`)
     } else {
@@ -289,16 +322,16 @@ function readGoalDashboardSnapshot(sessionID: string, {goalRead, sequenceRead: q
     if (!["handoff_pending","handed_off"].includes(goal.status)) actions.push("clear")
     const model = [goal.execution?.model?.providerID,goal.execution?.model?.modelID].filter(Boolean).join("/")
     metrics.push({label:"State",value:clean(goal.status,120)},{label:"Requirements",value:proven+"/"+required.length},
-      {label:"Turns",value:num(goal.usage?.turns)+"/"+budgetValue(goal.budget?.maxTurns,compactNumber)},
-      {label:"Tokens",value:compactNumber(num(goal.usage?.tokens))+"/"+budgetValue(goal.budget?.maxTokens,compactNumber)},
-      {label:"Cost",value:Math.max(0,finiteNumber(goal.usage?.cost)).toFixed(4)+"/"+budgetValue(goal.budget?.maxCost,v=>v.toFixed(4))},
-      {label:"Runtime",value:compactDuration(num(goal.usage?.runtimeMs))+"/"+budgetValue(goal.budget?.maxRuntimeMs,compactDuration)})
+      {label:"Turns",value:metricValue(goal.usage?.turns,compactNumber)+"/"+budgetValue(goal.budget?.maxTurns,compactNumber)},
+      {label:"Tokens",value:metricValue(goal.usage?.tokens,compactNumber)+"/"+budgetValue(goal.budget?.maxTokens,compactNumber)},
+      {label:"Cost",value:metricValue(goal.usage?.cost,v=>v.toFixed(4))+"/"+budgetValue(goal.budget?.maxCost,v=>v.toFixed(4))},
+      {label:"Runtime",value:metricValue(goal.usage?.runtimeMs,compactDuration)+"/"+budgetValue(goal.budget?.maxRuntimeMs,compactDuration)})
     const now = Date.now()
     const notes = goal.progressNotes ?? []
     const latest = notes.at(-1)
     const hostProgress = currentHostProgress(goal,now)
     const timestamp = (value: unknown) => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 8.64e15 ? new Date(value).toISOString() : ""
-    metrics.push({label:"Last host progress",value:age(hostProgress?.observedAt,now)},{label:"Stalled turns",value:String(num(goal.stalledTurns))})
+    metrics.push({label:"Last host progress",value:age(hostProgress?.observedAt,now)},{label:"Stalled turns",value:metricValue(goal.stalledTurns,compactNumber)})
     items.push({id:clean(goal.id,256),kind:"goal",title:clean(goal.objective),status:clean(goal.status,40),
       detail:clean(goal.stopReason||goal.progressNotes?.at(-1)?.summary||""),meta:clean((goal.completionMode??"verified")+" · r"+(goal.revision??"?")+(model?" · "+model:"")),
       current:proven,total:required.length,actions})
@@ -319,7 +352,7 @@ function readGoalDashboardSnapshot(sessionID: string, {goalRead, sequenceRead: q
     if (todo && typeof todo.total === "number") {
       const fresh = todo.goalRevision === goal.revision
       const active = todo.items?.find(item => item.status === "in_progress")
-      activity("activity:todo","Recorded Todo plan",fresh?"recorded":"stale",active?.content??"",num(todo.completed)+"/"+num(todo.total)+" done · "+num(todo.inProgress)+" active · "+num(todo.pending)+" pending · "+timestamp(todo.observedAt))
+      activity("activity:todo","Recorded Todo plan",fresh?"recorded":"stale",active?.content??"",metricValue(todo.completed,compactNumber)+"/"+compactNumber(todo.total)+" done · "+metricValue(todo.inProgress,compactNumber)+" active · "+metricValue(todo.pending,compactNumber)+" pending · "+timestamp(todo.observedAt))
     }
     for (const [index,raw] of goal.requirements.slice(0,50).entries()) {
       if (!raw || typeof raw !== "object") continue

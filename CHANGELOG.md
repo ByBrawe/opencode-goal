@@ -4,6 +4,8 @@ All notable changes to **OpenCode Goals** are documented here.
 
 ## 1.4.0 — release candidate (not published)
 
+- Keep native compaction terminal observations bound to the recorded reason and inputID where supplied; use only the accepted boundary's reason for lifecycle decisions (#277/#283).
+
 - Bound native Goal recovery streaks to five additional wakes across provider and pre-admission transport failures; honor valid provider retry-after delays and pause on invalid/excessive ones (#282).
 
 - Prioritize structured provider authentication, permission, quota and permanent failure signals over generic retry text; preserve transient backoff and prompt-overflow handling (#282).

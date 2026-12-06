@@ -43,12 +43,10 @@ import {
 import {
   classifyOpenCode2ExecutionFailure,
   clearOpenCode2HostLimitSession,
-  consumeOpenCode2CompactionReason,
   createOpenCode2HostLimitRuntime,
   enterNativeInfrastructureRecovery,
   MAX_NATIVE_INFRASTRUCTURE_RETRIES,
   markOpenCode2OwnedExecutionSuccess,
-  observeOpenCode2CompactionReason,
   observeOpenCode2NativeCompaction,
   repeatedOpenCode2CompactionReason,
 } from "./host-limits.js"
@@ -2507,7 +2505,6 @@ export const OpenCode2GoalsExperimental = {
             const sessionID = boundary.sessionID
             const data = nestedRecord(event, "data")
             let completedTelemetry: ReturnType<typeof finishOpenCode2TelemetryExecution>
-            if (sessionID) observeOpenCode2CompactionReason(hostLimitRuntime, sessionID, event)
             // A subagent's steps use the child's session ID. Refresh only the
             // deferred parent that the authoritative idle snapshot identified.
             if (sessionID && (type === "session.step.started" || type === "session.step.ended"
@@ -2581,7 +2578,7 @@ export const OpenCode2GoalsExperimental = {
             if (!autonomousEnabled || !sessionID) continue
 
             if (boundary.compaction.compactionFailed) {
-              const compactionReason = consumeOpenCode2CompactionReason(hostLimitRuntime, sessionID)
+              const compactionReason = boundary.compaction.compactionReason
               if (compactionReason === "auto") {
                 try {
                   const { store, goal } = await coordinatorGoal(sessionID)
@@ -2611,7 +2608,7 @@ export const OpenCode2GoalsExperimental = {
               continue
             }
             if (boundary.compaction.compactionCompleted) {
-              const compactionReason = consumeOpenCode2CompactionReason(hostLimitRuntime, sessionID)
+              const compactionReason = boundary.compaction.compactionReason
               try {
                 const { store, goal } = await coordinatorGoal(sessionID)
                 if (goal) {

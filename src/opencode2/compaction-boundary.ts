@@ -9,6 +9,8 @@ import {
 type CompactionObservation = {
   ended: boolean
   executionSucceeded: boolean
+  reason?: "auto" | "manual"
+  inputID?: string
 }
 
 export interface OpenCode2CompactionBoundaryRuntime {
@@ -21,11 +23,28 @@ export interface OpenCode2CompactionBoundaryResult {
   consumedExecution: boolean
   compactionCompleted: boolean
   compactionFailed: boolean
+  compactionReason?: "auto" | "manual"
   terminal?: OpenCode2ExecutionTerminal
 }
 
 export function createOpenCode2CompactionBoundaryRuntime(): OpenCode2CompactionBoundaryRuntime {
   return { sessions: new Map() }
+}
+
+// The native SDK exposes the start/failure inputID, but compaction.ended
+// in both 2.0.22 and 2.4.4 has no inputID. Compare identity whenever it is
+// supplied; missing legacy fields alone cannot establish a mismatch.
+function compactionIdentity(event: unknown): Pick<CompactionObservation, "reason" | "inputID"> {
+  const record = (value: unknown): Record<string, unknown> | undefined =>
+    value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+  const item = record(event)
+  const payload = record(item?.data) ?? record(item?.properties)
+  const reason = payload?.reason
+  const inputID = payload?.inputID
+  return {
+    ...(reason === "auto" || reason === "manual" ? { reason } : {}),
+    ...(typeof inputID === "string" && inputID.trim() ? { inputID } : {}),
+  }
 }
 
 export function observeOpenCode2CompactionBoundary(
@@ -41,7 +60,7 @@ export function observeOpenCode2CompactionBoundary(
   }
 
   if (type === "session.compaction.started") {
-    runtime.sessions.set(sessionID, { ended: false, executionSucceeded: false })
+    runtime.sessions.set(sessionID, { ended: false, executionSucceeded: false, ...compactionIdentity(event) })
     return {
       sessionID,
       recognized: true,
@@ -63,6 +82,19 @@ export function observeOpenCode2CompactionBoundary(
     }
   }
 
+  if (type === "session.compaction.ended" || type === "session.compaction.failed") {
+    const identity = compactionIdentity(event)
+    if ((state.reason && identity.reason && state.reason !== identity.reason) ||
+        (state.inputID && identity.inputID && state.inputID !== identity.inputID)) {
+      // Do not let another compaction close this observation or overwrite its
+      // reason. Generic execution terminals remain governed by the existing
+      // boundary because their public schema has no compaction inputID.
+      return { sessionID, recognized: true, consumedExecution: false, compactionCompleted: false, compactionFailed: false }
+    }
+    if (!state.reason && identity.reason) state.reason = identity.reason
+    if (!state.inputID && identity.inputID) state.inputID = identity.inputID
+  }
+
   if (type === "session.compaction.ended") {
     state.ended = true
     if (state.executionSucceeded) {
@@ -73,6 +105,7 @@ export function observeOpenCode2CompactionBoundary(
         consumedExecution: false,
         compactionCompleted: true,
         compactionFailed: false,
+        ...(state.reason ? { compactionReason: state.reason } : {}),
       }
     }
     return {
@@ -92,6 +125,7 @@ export function observeOpenCode2CompactionBoundary(
       consumedExecution: false,
       compactionCompleted: false,
       compactionFailed: true,
+      ...(state.reason ? { compactionReason: state.reason } : {}),
     }
   }
 
@@ -104,6 +138,7 @@ export function observeOpenCode2CompactionBoundary(
       consumedExecution: true,
       compactionCompleted: state.ended,
       compactionFailed: false,
+      ...(state.ended && state.reason ? { compactionReason: state.reason } : {}),
       terminal,
     }
   }
@@ -116,6 +151,7 @@ export function observeOpenCode2CompactionBoundary(
       consumedExecution: true,
       compactionCompleted: false,
       compactionFailed: true,
+      ...(state.reason ? { compactionReason: state.reason } : {}),
       terminal,
     }
   }

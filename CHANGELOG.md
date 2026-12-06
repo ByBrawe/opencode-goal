@@ -4,6 +4,8 @@ All notable changes to **OpenCode Goals** are documented here.
 
 ## 1.4.0 — release candidate (not published)
 
+- Bound native Goal recovery streaks to five additional wakes across provider and pre-admission transport failures; honor valid provider retry-after delays and pause on invalid/excessive ones (#282).
+
 - Prioritize structured provider authentication, permission, quota and permanent failure signals over generic retry text; preserve transient backoff and prompt-overflow handling (#282).
 
 - Keep companion ownership reserved when Loop storage changes during observation; require a valid full native Goal completion response before allowing GoalX takeover (#277/#283).

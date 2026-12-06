@@ -7,7 +7,6 @@ import { applyGoalBudget, budgetLimitHits } from "../runtime/accounting.js"
 import { formatGoalRuntimeFingerprint } from "../runtime/fingerprint.js"
 import {
   clearInfrastructureRecovery,
-  enterInfrastructureRecovery,
   isTransientInfrastructureError,
   markInfrastructureRecoveryDispatched,
 } from "../runtime/infrastructure-recovery.js"
@@ -46,6 +45,8 @@ import {
   clearOpenCode2HostLimitSession,
   consumeOpenCode2CompactionReason,
   createOpenCode2HostLimitRuntime,
+  enterNativeInfrastructureRecovery,
+  MAX_NATIVE_INFRASTRUCTURE_RETRIES,
   markOpenCode2OwnedExecutionSuccess,
   observeOpenCode2CompactionReason,
   observeOpenCode2NativeCompaction,
@@ -1777,9 +1778,10 @@ export const OpenCode2GoalsExperimental = {
         const result = await mutateGoal(store, sessionID, (latest) => {
           if (!stillCurrent() || latest.id !== goalID || latest.revision !== revision || latest.status !== "active") return null
           if (transient) {
-            return enterInfrastructureRecovery(latest, {
+            return enterNativeInfrastructureRecovery(latest, {
               kind: "continuation_dispatch",
               reason: String(error),
+              error,
             })
           }
           return pauseGoal(latest, admissionUncertain
@@ -2425,7 +2427,9 @@ export const OpenCode2GoalsExperimental = {
       cancelHostLimitRetry(goal.sessionID)
       if (lifecycleAbort.signal.aborted || !autonomousEnabled || goal.status !== "active") return
       const recovery = goal.infrastructureRecovery
-      if (!recovery || !Number.isFinite(recovery.nextRetryAt) || recovery.nextRetryAt <= 0) return
+      if (!recovery || !Number.isSafeInteger(recovery.attempt) || recovery.attempt < 1 ||
+          recovery.attempt > MAX_NATIVE_INFRASTRUCTURE_RETRIES ||
+          !Number.isFinite(recovery.nextRetryAt) || recovery.nextRetryAt <= 0) return
       installHostRetry({
         sessionID: goal.sessionID, goalID: goal.id, revision: goal.revision,
         kind: recovery.kind, attempt: recovery.attempt, startedAt: recovery.startedAt, retryAt: recovery.nextRetryAt,

@@ -39,6 +39,8 @@ Automatic retries use bounded exponential backoff:
 15s -> 30s -> 60s -> 120s -> 240s -> 300s cap
 ```
 
+Native V2 allows at most five additional automatic infrastructure wakes in one failure streak (provider and pre-admission transport failures share the same persisted count). The next failure pauses for explicit review. A successful owned execution or explicit resume clears the streak. Native `retryAfterMs` is a minimum delay, up to 15 minutes; a longer or malformed request pauses instead of retrying earlier. This bounds GoalX's additional wakes, not OpenCode's own provider retry policy or time spent waiting for a busy host. V1 retry policy is unchanged.
+
 The recovery state is persisted. On V1, startup restores pending retry timers. V2 retains recorded retry windows for inspection; a restart is not proof that the old timer or execution owner is still live. Use `/goalx status` and explicit `/goalx resume` after reviewing an unresolved V2 recovery.
 
 ## Single-owner rule

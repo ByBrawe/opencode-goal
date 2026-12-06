@@ -1,4 +1,4 @@
-import type { GoalState } from "../domain/types.js"
+import type { GoalInfrastructureRecoveryKind, GoalState } from "../domain/types.js"
 import {
   classifyInfrastructureFailure,
   fatalProviderReason,
@@ -140,6 +140,49 @@ export function normalizeOpenCode2ProviderFailure(error: unknown): HostSessionEr
   }
 }
 
+// Native OpenCode already retries requests internally. Bound the additional
+// Goal-owned wakes across provider and pre-admission transport failures.
+export const MAX_NATIVE_INFRASTRUCTURE_RETRIES = 5
+export const MAX_NATIVE_RETRY_AFTER_MS = 15 * 60_000
+
+export function enterNativeInfrastructureRecovery(
+  goal: GoalState,
+  input: { kind: GoalInfrastructureRecoveryKind; reason: string; error?: unknown; now?: number },
+): GoalState {
+  if (goal.status !== "active") return goal
+  const now = input.now ?? Date.now()
+  const previous = goal.infrastructureRecovery
+  if (previous && (!Number.isSafeInteger(previous.attempt) || previous.attempt < 1 ||
+      !Number.isFinite(previous.startedAt) || previous.startedAt < 0 || previous.startedAt > now ||
+      previous.attempt >= MAX_NATIVE_INFRASTRUCTURE_RETRIES)) {
+    return pauseForFatalProviderError(goal,
+      "Native Goal recovery retry limit reached or recovery record is invalid. Inspect the provider and session, then /goalx resume if appropriate.", now)
+  }
+  const item = record(input.error)
+  const nested = record(item?.error)
+  const requested = [item?.retryAfterMs, record(item?.data)?.retryAfterMs, nested?.retryAfterMs, record(nested?.data)?.retryAfterMs]
+    .filter(value => value !== undefined)
+  let minimumDelay = 0
+  for (const value of requested) {
+    // A bad or excessively long provider delay is not permission to retry
+    // sooner. Stop for review rather than clamp a server's requested wait.
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > MAX_NATIVE_RETRY_AFTER_MS) {
+      return pauseForFatalProviderError(goal,
+        "Native provider retry delay exceeds the supported recovery window or is invalid. Inspect the provider before /goalx resume.", now)
+    }
+    minimumDelay = Math.max(minimumDelay, value)
+  }
+  // Changing failure category does not start a fresh budget. A successful
+  // owned execution or explicit resume clears the existing recovery record.
+  const streak = previous && previous.kind !== input.kind
+    ? { ...goal, infrastructureRecovery: { ...previous, kind: input.kind } }
+    : goal
+  const recovering = enterInfrastructureRecovery(streak, { kind: input.kind, reason: input.reason, now })
+  const recovery = recovering.infrastructureRecovery
+  if (!recovery) return recovering
+  return { ...recovering, infrastructureRecovery: { ...recovery, nextRetryAt: Math.max(recovery.nextRetryAt, now + minimumDelay) } }
+}
+
 export function classifyOpenCode2ExecutionFailure(
   goal: GoalState,
   error: unknown,
@@ -170,15 +213,10 @@ export function classifyOpenCode2ExecutionFailure(
 
   if (isTransientInfrastructureError(error)) {
     const reason = normalized.data?.message ?? "Transient provider failure"
-    return {
-      kind: "transient",
-      reason,
-      goal: enterInfrastructureRecovery(goal, {
-        kind: "provider_retry",
-        reason,
-        now,
-      }),
-    }
+    const recovered = enterNativeInfrastructureRecovery(goal, { kind: "provider_retry", reason, error, now })
+    return recovered.status === "active"
+      ? { kind: "transient", reason, goal: recovered }
+      : { kind: "fatal", reason: recovered.stopReason ?? reason, goal: recovered }
   }
 
   const fatal = fatalProviderReason(normalized) ?? (classification === "permanent" ? `Provider request requires user review: ${normalized.data?.message ?? "Provider request failed"}` : undefined)

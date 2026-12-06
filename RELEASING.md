@@ -2,6 +2,8 @@
 
 **Manual releases only.** All GitHub Actions workflows were removed to stop runner consumption. Do not restore scheduled, push, pull-request or publishing workflows. An ordinary commit does not publish anything. The last verified npm version is 1.3.50. Changes to main after that publication remain unreleased.
 
+**Unpublished source candidate: 1.4.0.** Version metadata is staged, but this is not publication approval or evidence of a passing build/host check. Confirm registry availability before publishing. The prior published baseline remains 1.3.50.
+
 ## Package contract
 
 The public package root is the OpenCode 2 `Plugin.define({ id, setup })` entrypoint.

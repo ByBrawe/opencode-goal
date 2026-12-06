@@ -66,20 +66,43 @@ export function semanticVerifierHostEvidence(goal: GoalState, currentMessageID?:
  * Missing ancestors count as absence of the target; permissions/errors do not.
  */
 async function hostVerifiedAbsence(root: string, candidate: string): Promise<boolean> {
-  const absolute = resolveInside(root, candidate)
-  const relative = path.relative(path.resolve(root), absolute)
-  let cursor = path.resolve(root)
-  for (const segment of relative.split(path.sep).filter(Boolean)) {
-    cursor = path.join(cursor, segment)
-    try {
-      const info = await fs.lstat(cursor)
-      if (info.isSymbolicLink()) return false
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true
-      throw error
+  const base = path.resolve(root)
+  const relative = path.relative(base, resolveInside(root, candidate))
+  // A missing workspace is not evidence that a requested artifact was deleted.
+  // As in positive artifact verification, a user-selected root link may resolve
+  // to a real directory, but links beneath that directory are not accepted.
+  const realRoot = await fs.realpath(base)
+  const observe = async () => {
+    const rootInfo = await fs.lstat(realRoot)
+    if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) return undefined
+    const parents = [rootInfo]
+    let cursor = realRoot
+    const segments = relative.split(path.sep)
+    for (const [index, segment] of segments.entries()) {
+      cursor = path.join(cursor, segment)
+      try {
+        const info = await fs.lstat(cursor)
+        if (info.isSymbolicLink() || index === segments.length - 1 || !info.isDirectory()) return undefined
+        parents.push(info)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return { missing: cursor, parents }
+        throw error
+      }
     }
+    return undefined
   }
-  return false
+  const before = await observe()
+  if (!before) return false
+  const after = await observe()
+  if (!after || before.missing !== after.missing || before.parents.length !== after.parents.length) return false
+  // Reject replacement of a parent or a changed directory observation during
+  // the absence check. This remains a bounded snapshot, not an atomic lease.
+  if (before.parents.some((info, index) => {
+    const current = after.parents[index]
+    return !current || info.dev !== current.dev || info.ino !== current.ino ||
+      info.mtimeMs !== current.mtimeMs || info.ctimeMs !== current.ctimeMs
+  })) return false
+  return path.relative(realRoot, await fs.realpath(base)) === ""
 }
 
 /**
